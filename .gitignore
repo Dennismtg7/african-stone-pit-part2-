@@ -21,6 +21,7 @@ test-results/
 .playwright/
 .ms-playwright/
 qa-screenshots/
+e2e-artifacts/
 .externalNativeBuild/
 .cxx/
 *.aab

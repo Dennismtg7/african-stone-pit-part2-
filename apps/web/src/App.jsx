@@ -21,17 +21,26 @@ import { connectSocket } from './services/socket.js';
 
 const TUTORIAL_SEEN_KEY = 'stonepit_tutorial_seen';
 const ACTIVE_ROOM_KEY = 'stonepit_active_room';
+const TAB_ID = typeof crypto !== 'undefined' && crypto.randomUUID
+  ? crypto.randomUUID()
+  : `${Date.now()}-${Math.random()}`;
 
 function saveActiveRoom(data) {
   try {
-    if (data) sessionStorage.setItem(ACTIVE_ROOM_KEY, JSON.stringify(data));
-    else sessionStorage.removeItem(ACTIVE_ROOM_KEY);
+    if (data) {
+      localStorage.setItem(ACTIVE_ROOM_KEY, JSON.stringify({ ...data, ownerTabId: TAB_ID }));
+    } else {
+      const current = loadActiveRoom();
+      if (!current || current.ownerTabId === TAB_ID) {
+        localStorage.removeItem(ACTIVE_ROOM_KEY);
+      }
+    }
   } catch {}
 }
 
 function loadActiveRoom() {
   try {
-    const raw = sessionStorage.getItem(ACTIVE_ROOM_KEY);
+    const raw = localStorage.getItem(ACTIVE_ROOM_KEY);
     return raw ? JSON.parse(raw) : null;
   } catch {
     return null;
@@ -51,6 +60,7 @@ export default function App() {
   const pendingProfile = useRef(null);
   const animationRun = useRef(0);
   const gameRef = useRef(null);
+  const serverGameRef = useRef(null);
   const moveSeqRef = useRef(0);
   const gameIdRef = useRef(null);
   const muteStickersRef = useRef(false);
@@ -74,6 +84,7 @@ export default function App() {
   const [stickerFeed, setStickerFeed] = useState([]);
   const [opponentDeadlineMs, setOpponentDeadlineMs] = useState(null);
   const [rematchState, setRematchState] = useState(null);
+  const [supersededMessage, setSupersededMessage] = useState('');
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
   const [leaderboard, setLeaderboard] = useState([]);
@@ -109,8 +120,11 @@ export default function App() {
 
   async function animateMove(state, pit, movingPlayer, onFrameCaption) {
     const run = ++animationRun.current;
-    const { state: finalState, frames } = playMoveWithFrames(state, pit, movingPlayer);
-    const stepScale = settings.reducedMotion ? 0.35 : 1;
+    const { state: finalState, frames, chainCapped } = playMoveWithFrames(state, pit, movingPlayer);
+    const baseScale = settings.reducedMotion ? 0.35 : 1;
+    // Scale down per-step delay on ultra-long chains so 100+ frame turns don't stall the UI
+    const chainScale = frames.length > 24 ? Math.max(0.08, 24 / frames.length) : 1;
+    const stepScale = baseScale * chainScale;
 
     for (const [index, frame] of frames.entries()) {
       if (animationRun.current !== run) return finalState;
@@ -120,11 +134,14 @@ export default function App() {
       triggerHaptic(frame.type, settings.hapticsEnabled);
       if (onFrameCaption) onFrameCaption(frame);
       const baseDelay = frame.type === 'chain' ? 420 : frame.type === 'capture' ? 620 : frame.type === 'pick' ? 300 : 250;
-      await new Promise(resolve => setTimeout(resolve, Math.round(baseDelay * stepScale)));
+      await new Promise(resolve => setTimeout(resolve, Math.max(12, Math.round(baseDelay * stepScale))));
     }
     if (animationRun.current === run) {
       setGame(finalState);
       setAnimatedPit(null);
+      if (chainCapped) {
+        setNotice('256-chain safety cap reached — turn ended with stones kept in place.');
+      }
       if (finalState.status === 'finished') {
         playGameSound('win');
         triggerHaptic('win', settings.hapticsEnabled);
@@ -318,6 +335,10 @@ export default function App() {
       if (gameIdRef.current) {
         connection.emit('room:rejoin', { gameId: gameIdRef.current }, res => {
           if (res?.ok) {
+            animationRun.current++;
+            setAnimatedPit(null);
+            setBusy(false);
+            setSupersededMessage('');
             setGame(res.game.state);
             setMoveSeq(res.game.moveSeq || 0);
             setPlayers(res.game.players || null);
@@ -327,6 +348,15 @@ export default function App() {
           }
         });
       }
+    });
+
+    connection.on('room:superseded', ({ message }) => {
+      animationRun.current++;
+      setAnimatedPit(null);
+      setBusy(false);
+      setSupersededMessage(message || 'This match was opened in another tab. Moves are paused here.');
+      setNotice(message || 'This match was opened in another tab.');
+      saveActiveRoom(null);
     });
 
     connection.on('room:presence', ({ disconnectedPlayer, deadlineMs }) => {
@@ -364,21 +394,39 @@ export default function App() {
       }
       if (nextGame.status !== 'waiting') setScreen('game');
 
-      const prevBoard = gameRef.current;
-      const canAnimate = move && prevBoard && prevBoard.status === 'active' && moveSeqRef.current + 1 === move.moveSeq;
+      const prevAuthoritative = serverGameRef.current || gameRef.current;
+      const prevSeq = moveSeqRef.current;
+      serverGameRef.current = nextGame.state;
+      moveSeqRef.current = nextGame.moveSeq || 0;
+      const canAnimate = move && prevAuthoritative && prevAuthoritative.status === 'active' && prevSeq + 1 === move.moveSeq;
       if (canAnimate) {
+        const expectedRun = animationRun.current + 1;
         setBusy(true);
-        animateMove(prevBoard, move.pit, move.player)
-          .then(() => setGame(nextGame.state))
-          .catch(showError)
+        animateMove(prevAuthoritative, move.pit, move.player)
+          .then(() => {
+            if (animationRun.current === expectedRun) {
+              setGame(nextGame.state);
+            }
+          })
+          .catch(() => {
+            setGame(nextGame.state);
+          })
           .finally(() => {
-            setBusy(false);
+            if (animationRun.current === expectedRun) {
+              setBusy(false);
+            }
             if (nextGame.status === 'finished') {
               api('/api/me').then(({ user: refreshed }) => setUser(refreshed)).catch(() => {});
             }
           });
       } else {
+        animationRun.current++;
+        setAnimatedPit(null);
         setGame(nextGame.state);
+        setBusy(false);
+        if (move?.chainCapped) {
+          setNotice('256-chain safety cap reached — turn ended with stones kept in place.');
+        }
         if (nextGame.status === 'finished') {
           api('/api/me').then(({ user: refreshed }) => setUser(refreshed)).catch(() => {});
         }
@@ -399,8 +447,14 @@ export default function App() {
           reject(new Error(response?.error || 'Could not rejoin'));
           return;
         }
+        animationRun.current++;
+        setAnimatedPit(null);
+        setBusy(false);
+        setSupersededMessage('');
         setGameId(response.game.id);
         setMoveSeq(response.game.moveSeq || 0);
+        moveSeqRef.current = response.game.moveSeq || 0;
+        serverGameRef.current = response.game.state;
         setPlayer(response.player);
         setPlayers(response.game.players || null);
         setGameMode('online');
@@ -411,6 +465,7 @@ export default function App() {
           endReason: response.game.endReason ?? null
         });
         setRoomCode(response.game.roomCode || '');
+        saveActiveRoom({ gameId: response.game.id, roomCode: response.game.roomCode || '', player: response.player });
         setOpponentDeadlineMs(response.presence?.deadlineMs || null);
         setRematchState(response.rematch || null);
         setScreen(response.game.status === 'waiting' ? 'lobby' : 'game');
@@ -429,8 +484,11 @@ export default function App() {
             showError(new Error(response.error));
           } else {
             setNotice('');
+            setSupersededMessage('');
             setGameId(response.game.id);
             setMoveSeq(response.game.moveSeq || 0);
+            moveSeqRef.current = response.game.moveSeq || 0;
+            serverGameRef.current = response.game.state;
             setPlayer(response.player);
             setPlayers(response.game.players || null);
             setGameMode('online');
@@ -463,8 +521,11 @@ export default function App() {
             showError(new Error(response.error));
           } else {
             setNotice('');
+            setSupersededMessage('');
             setGameId(response.game.id);
             setMoveSeq(response.game.moveSeq || 0);
+            moveSeqRef.current = response.game.moveSeq || 0;
+            serverGameRef.current = response.game.state;
             setPlayer(response.player);
             setPlayers(response.game.players || null);
             setGameMode('online');
@@ -488,7 +549,7 @@ export default function App() {
   }
 
   async function makeMove(pit) {
-    if (!game || busy || game.status === 'finished') return;
+    if (!game || busy || game.status === 'finished' || supersededMessage) return;
     setBusy(true);
     try {
       if (gameMode === 'ai') {
@@ -513,12 +574,14 @@ export default function App() {
           }));
         }
       } else if (gameMode === 'online') {
-        await new Promise(resolve => {
+        const moveOutcome = await new Promise(resolve => {
           socket.emit('game:move', { gameId, pit, moveSeq }, response => {
             if (response?.error) showError(new Error(response.error));
-            resolve();
+            resolve(response);
           });
         });
+        // On success, game:state handler owns releasing busy once move animation finishes
+        if (!moveOutcome?.ok) setBusy(false);
       } else {
         const snapshotBeforeTurn = structuredClone(game);
         const updated = await animateMove(game, pit, game.currentPlayer);
@@ -527,8 +590,9 @@ export default function App() {
       }
     } catch (error) {
       showError(error);
-    } finally {
       setBusy(false);
+    } finally {
+      if (gameMode !== 'online') setBusy(false);
     }
   }
 
@@ -577,6 +641,7 @@ export default function App() {
     setGameId(null);
     setOpponentDeadlineMs(null);
     setRematchState(null);
+    setSupersededMessage('');
     setUndoStack([]);
     setScreen('home');
   }
@@ -667,6 +732,7 @@ export default function App() {
           stickerFeed={stickerFeed}
           opponentDeadlineMs={opponentDeadlineMs}
           rematchState={rematchState}
+          supersededMessage={supersededMessage}
           matchOutcome={matchOutcome}
           notice={notice}
           onUpdateSettings={updateSettings}

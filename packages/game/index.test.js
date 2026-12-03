@@ -92,6 +92,7 @@ test('caps endless chain moves gracefully without throwing and keeps stones in p
 
   const animated = playMoveWithFrames(state, PLAYER_PITS[2][4], 2);
   assert.deepEqual(animated.state, next);
+  assert.equal(animated.chainCapped, true);
   assert.equal(animated.frames.at(-1).type, 'turn');
 });
 

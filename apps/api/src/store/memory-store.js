@@ -41,7 +41,9 @@ export function createMemoryStore({
     };
   }
 
-  function sweepExpiredGames() {
+  let expireListener = null;
+
+  function sweepExpiredGames(onExpire = expireListener) {
     const currentMs = now();
     for (const [id, game] of games.entries()) {
       const updatedMs = game.updatedAt instanceof Date
@@ -54,11 +56,12 @@ export function createMemoryStore({
         (game.status === 'finished' && age >= finishedTtlMs)
       ) {
         games.delete(id);
+        if (onExpire) onExpire(id);
       }
     }
   }
 
-  const sweepTimer = setInterval(sweepExpiredGames, 60_000);
+  const sweepTimer = setInterval(() => sweepExpiredGames(), 60_000);
   sweepTimer.unref?.();
 
   async function withLock(gameId, task) {
@@ -82,7 +85,13 @@ export function createMemoryStore({
   return {
     mode: 'memory',
 
-    sweepExpiredGames,
+    setOnExpire(fn) {
+      expireListener = fn;
+    },
+
+    sweepExpiredGames() {
+      sweepExpiredGames(expireListener);
+    },
 
     async healthCheck() {
       return { status: 'ok', database: 'memory' };
@@ -138,7 +147,12 @@ export function createMemoryStore({
       if (openRooms >= maxRooms) {
         throw Object.assign(new Error('Server room capacity reached; try again shortly'), { status: 503 });
       }
-      const record = structuredClone({ id, ...gameData });
+      const record = structuredClone({
+        id,
+        ...gameData,
+        createdAt: new Date(now()),
+        updatedAt: new Date(now())
+      });
       games.set(id, record);
       return structuredClone(record);
     },
@@ -166,7 +180,7 @@ export function createMemoryStore({
         const current = games.get(gameId) || null;
         return handler(current ? structuredClone(current) : null, {
           updateGame(nextData) {
-            games.set(gameId, structuredClone({ id: gameId, ...nextData }));
+            games.set(gameId, structuredClone({ id: gameId, ...nextData, updatedAt: new Date(now()) }));
           },
           awardPlayers(awards) {
             for (const award of awards) {

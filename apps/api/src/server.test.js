@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
-import { createGame } from '@stonepit/game';
+import { createGame, PLAYER_PITS } from '@stonepit/game';
 import { io as createClient } from 'socket.io-client';
 import { createApp } from './app.js';
 import { createMemoryStore } from './store/memory-store.js';
@@ -17,7 +17,7 @@ async function startTestServer({ storeOptions, appOptions } = {}) {
     io.close();
     await new Promise(resolve => server.close(resolve));
   };
-  return { baseUrl, close, store };
+  return { baseUrl, close, store, cleanupSockets };
 }
 
 async function createGuestClient(baseUrl, name, avatar = '🦁') {
@@ -410,6 +410,167 @@ test('stickers enforce whitelist, rate limit, and deliver to opponent', async ()
 
     const throttled = await new Promise(resolve => c1.socket.emit('game:sticker', { gameId: created.game.id, emoji: '👏' }, resolve));
     assert.match(throttled.error, /too fast/i);
+  } finally {
+    c1?.socket.close();
+    c2?.socket.close();
+    await srv.close();
+  }
+});
+
+test('second-tab takeover supersedes old tab and rejects its moves', async () => {
+  const srv = await startTestServer();
+  let tab1;
+  let tab2;
+  let c2;
+  try {
+    tab1 = await createGuestClient(srv.baseUrl, 'TabPlayer');
+    c2 = await createGuestClient(srv.baseUrl, 'OtherPlayer');
+
+    const created = await new Promise(resolve => tab1.socket.emit('room:create', resolve));
+    await new Promise(resolve => c2.socket.emit('room:join', { code: created.game.roomCode }, resolve));
+
+    tab2 = createClient(srv.baseUrl, { auth: { token: tab1.token }, transports: ['websocket'], reconnection: false });
+    await new Promise(resolve => tab2.on('connect', resolve));
+
+    const supersededPromise = new Promise(resolve => tab1.socket.once('room:superseded', resolve));
+    const rejoin = await new Promise(resolve => tab2.emit('room:rejoin', { gameId: created.game.id }, resolve));
+    assert.equal(rejoin.ok, true);
+    const superseded = await supersededPromise;
+    assert.match(superseded.message, /another tab/i);
+
+    const oldTabMove = await new Promise(resolve =>
+      tab1.socket.emit('game:move', { gameId: created.game.id, pit: 12, moveSeq: 0 }, resolve)
+    );
+    assert.match(oldTabMove.error, /no longer active/i);
+
+    const newTabMove = await new Promise(resolve =>
+      tab2.emit('game:move', { gameId: created.game.id, pit: 12, moveSeq: 0 }, resolve)
+    );
+    assert.equal(newTabMove.ok, true);
+  } finally {
+    tab1?.socket.close();
+    tab2?.close();
+    c2?.socket.close();
+    await srv.close();
+  }
+});
+
+test('both players disconnecting abandons the match with no forfeit win awarded', async () => {
+  const srv = await startTestServer({ appOptions: { reconnectGraceMs: 120 } });
+  let c1;
+  let c2;
+  try {
+    c1 = await createGuestClient(srv.baseUrl, 'GhostOne');
+    c2 = await createGuestClient(srv.baseUrl, 'GhostTwo');
+
+    const created = await new Promise(resolve => c1.socket.emit('room:create', resolve));
+    await new Promise(resolve => c2.socket.emit('room:join', { code: created.game.roomCode }, resolve));
+
+    c1.socket.close();
+    c2.socket.close();
+    await new Promise(resolve => setTimeout(resolve, 260));
+
+    const finalGame = await srv.store.getGame(created.game.id);
+    assert.equal(finalGame.status, 'finished');
+    assert.equal(finalGame.endReason, 'abandoned');
+    assert.equal(finalGame.winner, null);
+    assert.equal(finalGame.forfeitBy, null);
+    assert.equal((await srv.store.getUser(c1.user.id)).wins, 0);
+    assert.equal((await srv.store.getUser(c2.user.id)).wins, 0);
+    assert.deepEqual(srv.cleanupSockets.stats(), { disconnectTimers: 0, rematchTimers: 0 });
+  } finally {
+    c1?.socket.close();
+    c2?.socket.close();
+    await srv.close();
+  }
+});
+
+test('all grace and rematch timers clear when a match finishes or expires', async () => {
+  let fakeNow = 1_000_000;
+  const srv = await startTestServer({
+    storeOptions: { activeTtlMs: 5_000, now: () => fakeNow },
+    appOptions: { reconnectGraceMs: 60_000, rematchTtlMs: 60_000 }
+  });
+  let c1;
+  let c2;
+  try {
+    c1 = await createGuestClient(srv.baseUrl, 'TimerOne');
+    c2 = await createGuestClient(srv.baseUrl, 'TimerTwo');
+
+    const created = await new Promise(resolve => c1.socket.emit('room:create', resolve));
+    await new Promise(resolve => c2.socket.emit('room:join', { code: created.game.roomCode }, resolve));
+
+    // Trigger a disconnect grace timer for P2, then finish via move before expiry
+    c2.socket.close();
+    await new Promise(resolve => setTimeout(resolve, 40));
+    assert.equal(srv.cleanupSockets.stats().disconnectTimers, 1);
+
+    await srv.store.runGameTransaction(created.game.id, async (current, tx) => {
+      const almostDone = createGame();
+      almostDone.pits.forEach(p => { p.count = 0; });
+      almostDone.pits[8].count = 8;
+      almostDone.pits[4].count = 2;
+      tx.updateGame({ ...current, state: almostDone });
+    });
+
+    const moveAck = await new Promise(resolve =>
+      c1.socket.emit('game:move', { gameId: created.game.id, pit: 8, moveSeq: 0 }, resolve)
+    );
+    assert.equal(moveAck.game.status, 'finished');
+    assert.deepEqual(srv.cleanupSockets.stats(), { disconnectTimers: 0, rematchTimers: 0 });
+
+    // Also verify room expiration clears timers
+    const room2 = await new Promise(resolve => c1.socket.emit('room:create', resolve));
+    const c3 = await createGuestClient(srv.baseUrl, 'TimerThree');
+    await new Promise(resolve => c3.socket.emit('room:join', { code: room2.game.roomCode }, resolve));
+    c3.socket.close();
+    await new Promise(resolve => setTimeout(resolve, 40));
+    assert.equal(srv.cleanupSockets.stats().disconnectTimers, 1);
+    fakeNow += 10_000;
+    srv.store.sweepExpiredGames();
+    assert.deepEqual(srv.cleanupSockets.stats(), { disconnectTimers: 0, rematchTimers: 0 });
+  } finally {
+    c1?.socket.close();
+    c2?.socket.close();
+    await srv.close();
+  }
+});
+
+test('online move hitting 256-chain cap signals chainCapped cleanly to server and clients', async () => {
+  const srv = await startTestServer();
+  let c1;
+  let c2;
+  try {
+    c1 = await createGuestClient(srv.baseUrl, 'CapOne');
+    c2 = await createGuestClient(srv.baseUrl, 'CapTwo');
+
+    const created = await new Promise(resolve => c1.socket.emit('room:create', resolve));
+    await new Promise(resolve => c2.socket.emit('room:join', { code: created.game.roomCode }, resolve));
+
+    await srv.store.runGameTransaction(created.game.id, async (current, tx) => {
+      const loopState = createGame();
+      loopState.pits.forEach(p => { p.count = 0; });
+      const cycleCounts = [2, 1, 0, 1, 2, 0, 1, 0];
+      PLAYER_PITS[2].forEach((idx, i) => { loopState.pits[idx].count = cycleCounts[i]; });
+      loopState.pits[12].count = 3;
+      loopState.currentPlayer = 2;
+      tx.updateGame({ ...current, state: loopState });
+    });
+
+    const p1Broadcast = new Promise(resolve => {
+      c1.socket.on('game:state', payload => {
+        if (payload.move) resolve(payload);
+      });
+    });
+    const moveAck = await new Promise(resolve =>
+      c2.socket.emit('game:move', { gameId: created.game.id, pit: PLAYER_PITS[2][4], moveSeq: 0 }, resolve)
+    );
+    assert.equal(moveAck.ok, true);
+    assert.equal(moveAck.move.chainCapped, true);
+    assert.equal(moveAck.game.state.currentPlayer, 1);
+
+    const broadcast = await p1Broadcast;
+    assert.equal(broadcast.move.chainCapped, true);
   } finally {
     c1?.socket.close();
     c2?.socket.close();

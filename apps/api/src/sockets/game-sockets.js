@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { createGame, playMove } from '@stonepit/game';
+import { createGame, playMoveWithFrames } from '@stonepit/game';
 import { ALLOWED_STICKERS } from '../constants.js';
 import { buildAwards, publicGame } from '../routes/game-routes.js';
 
@@ -17,7 +17,6 @@ export function installGameSockets(io, {
   reconnectGraceMs = Number(process.env.RECONNECT_GRACE_MS || 45_000),
   rematchTtlMs = Number(process.env.REMATCH_TTL_MS || 30_000)
 } = {}) {
-  // Per-game ephemeral coordination (disconnect timers, rematch votes, socket tracking)
   const disconnectTimers = new Map(); // `${gameId}:${player}` -> { timer, deadlineMs }
   const rematchState = new Map();     // gameId -> { votes: Set<number>, timer, expiresAt }
   const activeSockets = new Map();    // userId -> Set<socket>
@@ -59,22 +58,41 @@ export function installGameSockets(io, {
     return false;
   }
 
+  function supersedeOlderTabs(userId, gameId, currentSocket) {
+    const set = activeSockets.get(userId);
+    if (!set) return;
+    for (const s of set) {
+      if (s !== currentSocket && s.connected && s.rooms.has(gameId)) {
+        s.leave(gameId);
+        if (s.data.gameId === gameId) s.data.gameId = null;
+        s.emit('room:superseded', {
+          gameId,
+          message: 'You opened this match in another tab. Moves are paused here.'
+        });
+      }
+    }
+  }
+
   async function forfeitGame(gameId, forfeitingPlayer, reason) {
     clearAllTimersForGame(gameId);
-    const winner = forfeitingPlayer === 1 ? 2 : 1;
+    const otherPlayer = forfeitingPlayer === 1 ? 2 : 1;
     const finished = await store.runGameTransaction(gameId, async (current, tx) => {
       if (!current || current.mode !== 'online' || current.status !== 'active') return null;
+      const otherId = otherPlayer === 1 ? current.player1Id : current.player2Id;
+      const bothDisconnected = reason === 'disconnect_timeout' && !hasActiveSocketInRoom(otherId, gameId);
       const nextState = { ...current.state, status: 'finished' };
       const next = {
         ...current,
         state: nextState,
         status: 'finished',
-        winner,
-        forfeitBy: forfeitingPlayer,
-        endReason: reason,
+        winner: bothDisconnected ? null : otherPlayer,
+        forfeitBy: bothDisconnected ? null : forfeitingPlayer,
+        endReason: bothDisconnected ? 'abandoned' : reason,
         updatedAt: new Date()
       };
-      tx.awardPlayers(buildAwards(current, nextState, winner));
+      if (!bothDisconnected) {
+        tx.awardPlayers(buildAwards(current, nextState, otherPlayer));
+      }
       tx.updateGame(next);
       return next;
     });
@@ -163,6 +181,7 @@ export function installGameSockets(io, {
         });
         socket.join(game.id);
         socket.data.gameId = game.id;
+        supersedeOlderTabs(userId, game.id, socket);
         const payload = { game: publicGame(game) };
         ack({ ...payload, player: 2 });
         io.to(game.id).emit('game:state', payload);
@@ -177,12 +196,14 @@ export function installGameSockets(io, {
         if (!cleanId) return ack({ error: 'Invalid room' });
         const game = await store.getGame(cleanId);
         if (!game || game.mode !== 'online') {
+          clearAllTimersForGame(cleanId);
           return ack({ error: 'Match no longer exists' });
         }
         const seat = game.player1Id === userId ? 1 : game.player2Id === userId ? 2 : null;
         if (!seat) {
           return ack({ error: 'You are not a player in this match' });
         }
+        supersedeOlderTabs(userId, game.id, socket);
         socket.join(game.id);
         socket.data.gameId = game.id;
         clearDisconnectTimer(game.id, seat);
@@ -207,7 +228,10 @@ export function installGameSockets(io, {
         const game = await store.getGame(cleanId);
         socket.leave(cleanId);
         if (socket.data.gameId === cleanId) socket.data.gameId = null;
-        if (!game) return ack({ ok: true });
+        if (!game) {
+          clearAllTimersForGame(cleanId);
+          return ack({ ok: true });
+        }
 
         const seat = game.player1Id === userId ? 1 : game.player2Id === userId ? 2 : null;
         if (!seat) return ack({ ok: true });
@@ -232,11 +256,16 @@ export function installGameSockets(io, {
 
     socket.on('game:move', async ({ gameId, pit, moveSeq } = {}, ack = () => {}) => {
       try {
+        const cleanId = String(gameId || '');
+        if (!socket.rooms.has(cleanId)) {
+          return ack({ error: 'This tab is no longer active for this match' });
+        }
         if (!Number.isInteger(pit)) return ack({ error: 'Select a valid pit' });
         if (!Number.isInteger(moveSeq)) return ack({ error: 'Move sequence is required' });
 
-        const outcome = await store.runGameTransaction(String(gameId || ''), async (current, tx) => {
+        const outcome = await store.runGameTransaction(cleanId, async (current, tx) => {
           if (!current || current.mode !== 'online' || current.status !== 'active') {
+            clearAllTimersForGame(cleanId);
             throw new Error('Game is unavailable');
           }
           if (moveSeq !== (current.moveSeq || 0)) {
@@ -245,7 +274,7 @@ export function installGameSockets(io, {
           const expectedPlayerId = current.state.currentPlayer === 1 ? current.player1Id : current.player2Id;
           if (expectedPlayerId !== userId) throw new Error('It is not your turn');
           const player = current.state.currentPlayer;
-          const nextGameState = playMove(current.state, pit, player);
+          const { state: nextGameState, chainCapped } = playMoveWithFrames(current.state, pit, player);
           const status = nextGameState.status === 'finished' ? 'finished' : 'active';
           const nextMoveSeq = (current.moveSeq || 0) + 1;
           const winner = status === 'finished'
@@ -266,8 +295,12 @@ export function installGameSockets(io, {
             tx.awardPlayers(buildAwards(current, nextGameState));
           }
           tx.updateGame(next);
-          return { game: next, move: { pit, player, moveSeq: nextMoveSeq } };
+          return { game: next, move: { pit, player, moveSeq: nextMoveSeq, chainCapped } };
         });
+
+        if (outcome.game.status === 'finished') {
+          clearAllTimersForGame(outcome.game.id);
+        }
 
         const payload = {
           game: publicGame(outcome.game),
@@ -382,7 +415,10 @@ export function installGameSockets(io, {
 
       try {
         const game = await store.getGame(gameId);
-        if (!game || game.mode !== 'online') return;
+        if (!game || game.mode !== 'online') {
+          clearAllTimersForGame(gameId);
+          return;
+        }
         const seat = game.player1Id === userId ? 1 : game.player2Id === userId ? 2 : null;
         if (!seat) return;
 
@@ -413,10 +449,17 @@ export function installGameSockets(io, {
     });
   });
 
-  return function cleanupSockets() {
+  function cleanupSockets() {
     for (const entry of disconnectTimers.values()) clearTimeout(entry.timer);
     disconnectTimers.clear();
     for (const entry of rematchState.values()) clearTimeout(entry.timer);
     rematchState.clear();
-  };
+  }
+  cleanupSockets.stats = () => ({
+    disconnectTimers: disconnectTimers.size,
+    rematchTimers: rematchState.size
+  });
+  cleanupSockets.clearForGame = clearAllTimersForGame;
+
+  return cleanupSockets;
 }

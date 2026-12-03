@@ -70,6 +70,9 @@ export function createApp({
 
   io.use(authService.socketAuth);
   const cleanupSockets = installGameSockets(io, { store, reconnectGraceMs, rematchTtlMs });
+  if (typeof store.setOnExpire === 'function') {
+    store.setOnExpire(expiredGameId => cleanupSockets.clearForGame(expiredGameId));
+  }
 
   return { app, server, io, store, cleanupSockets };
 }

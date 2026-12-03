@@ -10,6 +10,7 @@
     "dev": "concurrently -k -n api,web -c yellow,cyan \"npm:dev --workspace @stonepit/api\" \"npm:dev --workspace @stonepit/web\"",
     "build": "npm run build --workspace @stonepit/web",
     "test": "npm test --workspace @stonepit/game && npm test --workspace @stonepit/api && npm test --workspace @stonepit/web",
+    "test:e2e": "node tests/e2e/run-e2e.mjs",
     "check": "npm run build && npm test"
   },
   "devDependencies": {

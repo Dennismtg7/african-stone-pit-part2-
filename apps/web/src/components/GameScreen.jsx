@@ -100,6 +100,7 @@ export function GameScreen({
   stickerFeed,
   opponentDeadlineMs,
   rematchState,
+  supersededMessage,
   matchOutcome,
   notice,
   onUpdateSettings,
@@ -122,7 +123,7 @@ export function GameScreen({
   const currentPlayer = game.currentPlayer;
   const owned = PLAYER_PITS[currentPlayer];
   const isDemo = gameMode === 'demo';
-  const isYourTurn = !isDemo && (gameMode === 'local' || (gameMode === 'online' ? player === currentPlayer : currentPlayer === 1));
+  const isYourTurn = !isDemo && !supersededMessage && (gameMode === 'local' || (gameMode === 'online' ? player === currentPlayer : currentPlayer === 1));
   const perspective = gameMode === 'online' ? player : 1;
   const layout = getBoardLayout(perspective);
   const confirmOnTap = shouldRequireConfirm(settings.confirmMoves);
@@ -255,7 +256,9 @@ export function GameScreen({
     ? `${playerNames[matchOutcome.forfeitBy]} left the match (forfeit).`
     : matchOutcome?.endReason === 'disconnect_timeout'
       ? `${playerNames[matchOutcome.forfeitBy]} did not reconnect in time (forfeit).`
-      : null;
+      : matchOutcome?.endReason === 'abandoned'
+        ? 'Both players disconnected — match abandoned with no forfeit awarded.'
+        : null;
 
   const hasVotedRematch = Boolean(rematchState?.votes?.includes(player));
   const opponentVotedRematch = Boolean(rematchState?.votes?.includes(player === 1 ? 2 : 1));
@@ -272,6 +275,12 @@ export function GameScreen({
               : 'CHAIN CAPTURE GAME · BY MTG7'}
         </p>
       </header>
+
+      {supersededMessage && (
+        <div className="presence-banner" role="alert">
+          ⚠️ {supersededMessage}
+        </div>
+      )}
 
       {secondsLeft !== null && game.status === 'active' && (
         <div className="presence-banner" role="alert">

@@ -99,8 +99,9 @@ export function playMove(current, pit, player = current.currentPlayer) {
 
 export function playMoveWithFrames(current, pit, player = current.currentPlayer) {
   const frames = [];
-  const state = playMoveInternal(current, pit, player, frames);
-  return { state, frames };
+  const meta = { chainCapped: false };
+  const state = playMoveInternal(current, pit, player, frames, meta);
+  return { state, frames, chainCapped: meta.chainCapped };
 }
 
 export function chooseAiMove(state, difficulty = 'easy') {
