@@ -259,12 +259,31 @@ test('enforces room cap and expires abandoned waiting rooms', async () => {
   assert.equal(await store.getGame('g1'), null);
 });
 
-test('payment webhook verifies provider signature before accepting callback', async () => {
+test('payment webhook fails closed without secret, verifies raw HMAC, and is idempotent on replay', async () => {
   const prevSecret = process.env.INTASEND_WEBHOOK_SECRET;
+  const prevKey = process.env.INTASEND_SECRET_KEY;
+  delete process.env.INTASEND_WEBHOOK_SECRET;
+  delete process.env.INTASEND_SECRET_KEY;
+
+  const srvNoSecret = await startTestServer();
+  try {
+    const noSecretRes = await fetch(`${srvNoSecret.baseUrl}/api/payments/webhook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ invoice_id: 'inv_0', state: 'completed' })
+    });
+    assert.equal(noSecretRes.status, 503);
+  } finally {
+    await srvNoSecret.close();
+  }
+
   process.env.INTASEND_WEBHOOK_SECRET = 'test-webhook-secret';
   const srv = await startTestServer();
   try {
-    const payload = JSON.stringify({ invoice_id: 'inv_123', state: 'completed' });
+    const user = await srv.store.upsertUser('u_pay', { name: 'Buyer', avatar: '🦁' });
+    const startCoins = user.coins;
+
+    const payload = JSON.stringify({ invoice_id: 'inv_123', state: 'completed', userId: 'u_pay', itemId: 'sc-sm' });
     const bad = await fetch(`${srv.baseUrl}/api/payments/webhook`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'x-intasend-signature': 'bad' },
@@ -273,16 +292,52 @@ test('payment webhook verifies provider signature before accepting callback', as
     assert.equal(bad.status, 401);
 
     const sig = createHmac('sha256', 'test-webhook-secret').update(payload).digest('hex');
-    const good = await fetch(`${srv.baseUrl}/api/payments/webhook`, {
+    const first = await fetch(`${srv.baseUrl}/api/payments/webhook`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'x-intasend-signature': sig },
       body: payload
     });
-    assert.equal(good.status, 200);
-    assert.deepEqual(await good.json(), { received: true });
+    assert.equal(first.status, 200);
+    assert.deepEqual(await first.json(), { received: true, duplicate: false, credited: true });
+    assert.equal((await srv.store.getUser('u_pay')).coins, startCoins + 500);
+
+    // Replayed webhook must not double-credit
+    const replay = await fetch(`${srv.baseUrl}/api/payments/webhook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-intasend-signature': sig },
+      body: payload
+    });
+    assert.equal(replay.status, 200);
+    assert.deepEqual(await replay.json(), { received: true, duplicate: true, credited: false });
+    assert.equal((await srv.store.getUser('u_pay')).coins, startCoins + 500);
   } finally {
     if (prevSecret === undefined) delete process.env.INTASEND_WEBHOOK_SECRET;
     else process.env.INTASEND_WEBHOOK_SECRET = prevSecret;
+    if (prevKey === undefined) delete process.env.INTASEND_SECRET_KEY;
+    else process.env.INTASEND_SECRET_KEY = prevKey;
     await srv.close();
+  }
+});
+
+test('production CORS rejects arbitrary LAN origin while non-production allows it', async () => {
+  const prodSrv = await startTestServer({
+    appOptions: { isProduction: true, webOrigin: 'https://stonepit.example' }
+  });
+  const devSrv = await startTestServer({
+    appOptions: { isProduction: false, webOrigin: 'http://localhost:5173' }
+  });
+  try {
+    const prodRes = await fetch(`${prodSrv.baseUrl}/api/health`, {
+      headers: { Origin: 'http://192.168.1.50:5173' }
+    });
+    assert.equal(prodRes.headers.get('access-control-allow-origin'), null);
+
+    const devRes = await fetch(`${devSrv.baseUrl}/api/health`, {
+      headers: { Origin: 'http://192.168.1.50:5173' }
+    });
+    assert.equal(devRes.headers.get('access-control-allow-origin'), 'http://192.168.1.50:5173');
+  } finally {
+    await prodSrv.close();
+    await devSrv.close();
   }
 });

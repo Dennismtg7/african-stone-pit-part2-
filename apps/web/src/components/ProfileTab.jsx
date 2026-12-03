@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { AVATARS } from '../constants.js';
 
-export function ProfileTab({ user, onSave }) {
+export function ProfileTab({ user, practiceStats, onSave }) {
   const [name, setName] = useState(user.name);
   const [avatar, setAvatar] = useState(user.avatar);
 
@@ -14,6 +14,11 @@ export function ProfileTab({ user, onSave }) {
     <section className="panel profile-panel">
       <p className="eyebrow">YOUR ACCOUNT</p>
       <h1>Player profile</h1>
+      {practiceStats && (
+        <p className="muted small" style={{ marginBottom: 14 }}>
+          🤖 Practice vs AI (local-only): <strong>{practiceStats.wins}</strong> wins · <strong>{practiceStats.games}</strong> games · <strong>{practiceStats.captures}</strong> captures
+        </p>
+      )}
       <form onSubmit={event => { event.preventDefault(); onSave({ name, avatar }); }}>
         <label>
           Display name

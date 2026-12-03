@@ -12,6 +12,7 @@ function Stat({ label, value }) {
 
 export function HomeScreen({
   user,
+  practiceStats,
   screen,
   setScreen,
   difficulty,
@@ -92,11 +93,13 @@ export function HomeScreen({
           <strong>Pass & Play</strong>
           <small>Two players, one device</small>
         </button>
-        <button className="mode-card" onClick={() => setScreen('difficulty')}>
-          <span>🤖</span>
-          <strong>Play vs AI</strong>
-          <small>Practice against the computer</small>
-        </button>
+        <div className="mode-card-wrap">
+          <button className="mode-card" onClick={() => setScreen('difficulty')}>
+            <span>🤖</span>
+            <strong>Play vs AI</strong>
+            <small>Practice against the computer (local-only)</small>
+          </button>
+        </div>
         <button className="mode-card" onClick={() => setScreen('online')}>
           <span>🌐</span>
           <strong>Online</strong>
@@ -105,12 +108,17 @@ export function HomeScreen({
       </div>
 
       <section className="panel stats-panel">
-        <h2>Your progress</h2>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 14 }}>
+          <h2 style={{ margin: 0 }}>Online ranked stats</h2>
+          <span className="practice-badge" title="Practice games vs AI are saved locally and do not affect the online leaderboard">
+            🤖 Practice vs AI: {practiceStats?.wins || 0}W / {practiceStats?.games || 0}G (local)
+          </span>
+        </div>
         <div className="stats-grid">
           <Stat label="Games" value={user.games || 0} />
           <Stat label="Wins" value={user.wins || 0} />
           <Stat label="Captures" value={user.captures || 0} />
-          <Stat label="XP" value={user.xp || 0} />
+          <Stat label="Points" value={user.points ?? ((user.wins || 0) * 100 + (user.captures || 0))} />
         </div>
       </section>
 

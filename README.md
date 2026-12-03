@@ -11,6 +11,7 @@ African Stone Pit is a real-time African two-row Mancala-family board game built
   ```
 - Open `http://localhost:5173`. Guest/nickname sessions work immediately for local Pass & Play, vs AI, and real-time online rooms.
 - **Note on Default In-Memory Store:** When Firebase credentials are not configured, the API uses an in-memory store for guest sessions, rooms, and leaderboard data. **All in-memory state resets when the server restarts.**
+- **Production Reverse Proxy:** When `NODE_ENV=production`, Express enables `app.set('trust proxy', 1)` so per-IP rate limiting uses the forwarded client IP cleanly behind a single reverse proxy (e.g. Render, Fly, Nginx). Do not expose the server directly to untrusted clients with spoofed `X-Forwarded-For` headers in production without a proxy in front.
 
 ## Optional Firebase & M-Pesa Setup
 

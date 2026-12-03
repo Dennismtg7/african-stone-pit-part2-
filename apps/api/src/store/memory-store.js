@@ -19,8 +19,11 @@ export function createMemoryStore({
   const users = new Map();
   const games = new Map();
   const gameLocks = new Map();
+  const processedInvoices = new Map();
 
   function buildUser(id, data) {
+    const wins = data.wins || 0;
+    const captures = data.captures || 0;
     return {
       id,
       email: data.email || '',
@@ -28,9 +31,10 @@ export function createMemoryStore({
       avatar: data.avatar || '🦁',
       isGuest: Boolean(data.isGuest),
       coins: data.coins ?? STARTING_COINS,
-      wins: data.wins || 0,
+      wins,
       games: data.games || 0,
-      captures: data.captures || 0,
+      captures,
+      points: data.points ?? (wins * 100 + captures),
       streak: data.streak || 0,
       xp: data.xp || 0,
       createdAt: data.createdAt || new Date(now())
@@ -122,9 +126,9 @@ export function createMemoryStore({
           wins: user.wins || 0,
           games: user.games || 0,
           captures: user.captures || 0,
-          points: (user.wins || 0) * 100 + (user.captures || 0)
+          points: user.points ?? ((user.wins || 0) * 100 + (user.captures || 0))
         }))
-        .sort((a, b) => b.points - a.points || b.wins - a.wins)
+        .sort((a, b) => b.points - a.points)
         .slice(0, limit);
     },
 
@@ -172,6 +176,7 @@ export function createMemoryStore({
               user.games = (user.games || 0) + 1;
               user.wins = (user.wins || 0) + (won ? 1 : 0);
               user.captures = (user.captures || 0) + (award.captured || 0);
+              user.points = user.wins * 100 + user.captures;
               user.streak = won ? (user.streak || 0) + 1 : award.draw ? (user.streak || 0) : 0;
               user.xp = (user.xp || 0) + (won ? 50 : 10);
               user.coins = (user.coins ?? STARTING_COINS) + (award.captured || 0) + (won ? 30 : 0);
@@ -183,6 +188,23 @@ export function createMemoryStore({
 
     async deleteGame(gameId) {
       games.delete(gameId);
+    },
+
+    async recordWebhookPayment({ invoiceId, state, userId, coinAmount = 0 }) {
+      const key = String(invoiceId || '');
+      if (!key) return { duplicate: false, credited: false };
+      if (processedInvoices.has(key)) {
+        return { duplicate: true, credited: false };
+      }
+      processedInvoices.set(key, state);
+      if (state === 'completed' && userId && coinAmount > 0) {
+        const user = users.get(userId);
+        if (user) {
+          user.coins = (user.coins ?? STARTING_COINS) + coinAmount;
+          return { duplicate: false, credited: true };
+        }
+      }
+      return { duplicate: false, credited: false };
     }
   };
 }

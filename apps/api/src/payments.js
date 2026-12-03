@@ -26,24 +26,41 @@ function requireRegisteredAccount(req, res, next) {
   next();
 }
 
-export function installPaymentRoutes(app, { authService }) {
-  // Webhook callback must verify provider signature/challenge before processing
-  app.post('/api/payments/webhook', async (req, res) => {
-    const secret = process.env.INTASEND_WEBHOOK_SECRET || process.env.INTASEND_SECRET_KEY;
-    if (!secret) {
-      return res.status(503).json({ error: 'Payment webhook verification is not configured' });
+export function installPaymentRoutes(app, { store, authService }) {
+  // Webhook callback must verify provider signature/challenge over the exact raw body before processing
+  app.post('/api/payments/webhook', async (req, res, next) => {
+    try {
+      const secret = process.env.INTASEND_WEBHOOK_SECRET || process.env.INTASEND_SECRET_KEY;
+      if (!secret) {
+        return res.status(503).json({ error: 'Payment webhook verification is not configured' });
+      }
+      if (!Buffer.isBuffer(req.rawBody)) {
+        return res.status(400).json({ error: 'Raw JSON request body is required' });
+      }
+      const valid = verifyWebhookSignature(
+        req.rawBody,
+        req.get('x-intasend-signature'),
+        req.get('challenge'),
+        secret
+      );
+      if (!valid) {
+        return res.status(401).json({ error: 'Invalid payment provider signature' });
+      }
+
+      const invoiceId = req.body?.invoice_id || req.body?.id || req.body?.invoice?.id;
+      const state = String(req.body?.state || '').toLowerCase();
+      const itemId = String(req.body?.itemId || '');
+      const pack = COIN_PACKS.get(itemId);
+      const outcome = await store.recordWebhookPayment({
+        invoiceId,
+        state,
+        userId: req.body?.userId,
+        coinAmount: pack?.amount || 0
+      });
+      res.json({ received: true, ...outcome });
+    } catch (error) {
+      next(error);
     }
-    const rawBody = req.rawBody || Buffer.from(JSON.stringify(req.body || {}));
-    const valid = verifyWebhookSignature(
-      rawBody,
-      req.get('x-intasend-signature'),
-      req.get('challenge'),
-      secret
-    );
-    if (!valid) {
-      return res.status(401).json({ error: 'Invalid payment provider signature' });
-    }
-    res.json({ received: true });
   });
 
   app.use('/api/payments', authService.requireAuth, requireRegisteredAccount);

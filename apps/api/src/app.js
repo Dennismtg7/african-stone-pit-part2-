@@ -10,9 +10,10 @@ import { installUserRoutes } from './routes/user-routes.js';
 import { installGameSockets } from './sockets/game-sockets.js';
 import { createStore } from './store/index.js';
 
-function isAllowedDevOrigin(origin, configuredOrigin) {
+function isAllowedOrigin(origin, configuredOrigin, isProduction) {
   if (!origin) return true;
   if (configuredOrigin && origin === configuredOrigin) return true;
+  if (isProduction) return false;
   return /^https?:\/\/(localhost|127\.0\.0\.1|192\.168\.\d+\.\d+|172\.\d+\.\d+\.\d+)(:\d+)?$/i.test(origin);
 }
 
@@ -20,17 +21,17 @@ export function createApp({
   store = createStore(),
   firebaseEnabled = firebaseConfigured,
   webOrigin = process.env.WEB_ORIGIN || 'http://localhost:5173',
+  isProduction = process.env.NODE_ENV === 'production',
   guestRateLimit
 } = {}) {
   const app = express();
+  if (isProduction) {
+    app.set('trust proxy', 1);
+  }
   const server = http.createServer(app);
   const corsOptions = {
     origin(origin, callback) {
-      if (isAllowedDevOrigin(origin, webOrigin)) {
-        callback(null, true);
-      } else {
-        callback(new Error('Origin not allowed by CORS'));
-      }
+      callback(null, isAllowedOrigin(origin, webOrigin, isProduction));
     }
   };
 
@@ -55,7 +56,7 @@ export function createApp({
 
   installUserRoutes(app, { store, authService, guestRateLimit });
   installGameRoutes(app, { store, authService });
-  installPaymentRoutes(app, { authService });
+  installPaymentRoutes(app, { store, authService });
 
   app.use((error, _req, res, _next) => {
     if (error.status === 400 && error.type === 'entity.parse.failed') {

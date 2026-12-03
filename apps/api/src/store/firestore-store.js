@@ -37,6 +37,7 @@ export function createFirestoreStore() {
             wins: 0,
             games: 0,
             captures: 0,
+            points: 0,
             streak: 0,
             xp: 0,
             createdAt: new Date()
@@ -63,21 +64,18 @@ export function createFirestoreStore() {
     },
 
     async getLeaderboard(limit = 50) {
-      const snapshot = await users.orderBy('wins', 'desc').limit(100).get();
-      return snapshot.docs
-        .map(doc => {
-          const user = doc.data();
-          return {
-            name: user.name,
-            avatar: user.avatar,
-            wins: user.wins || 0,
-            games: user.games || 0,
-            captures: user.captures || 0,
-            points: (user.wins || 0) * 100 + (user.captures || 0)
-          };
-        })
-        .sort((a, b) => b.points - a.points || b.wins - a.wins)
-        .slice(0, limit);
+      const snapshot = await users.orderBy('points', 'desc').limit(limit).get();
+      return snapshot.docs.map(doc => {
+        const user = doc.data();
+        return {
+          name: user.name,
+          avatar: user.avatar,
+          wins: user.wins || 0,
+          games: user.games || 0,
+          captures: user.captures || 0,
+          points: user.points ?? ((user.wins || 0) * 100 + (user.captures || 0))
+        };
+      });
     },
 
     async createGame(id, gameData) {
@@ -120,10 +118,13 @@ export function createFirestoreStore() {
           pendingAwards.forEach((award, index) => {
             const userData = userSnapshots[index].data() || {};
             const won = Boolean(award.won);
+            const wins = (userData.wins || 0) + (won ? 1 : 0);
+            const captures = (userData.captures || 0) + (award.captured || 0);
             transaction.set(users.doc(award.userId), {
               games: (userData.games || 0) + 1,
-              wins: (userData.wins || 0) + (won ? 1 : 0),
-              captures: (userData.captures || 0) + (award.captured || 0),
+              wins,
+              captures,
+              points: wins * 100 + captures,
               streak: won ? (userData.streak || 0) + 1 : award.draw ? (userData.streak || 0) : 0,
               xp: (userData.xp || 0) + (won ? 50 : 10),
               coins: (userData.coins ?? STARTING_COINS) + (award.captured || 0) + (won ? 30 : 0)
@@ -139,6 +140,35 @@ export function createFirestoreStore() {
 
     async deleteGame(gameId) {
       await games.doc(gameId).delete();
+    },
+
+    async recordWebhookPayment({ invoiceId, state }) {
+      const invoiceKey = String(invoiceId || '');
+      if (!invoiceKey) return { duplicate: false, credited: false };
+      const matching = await db.collection('payments').where('providerInvoiceId', '==', invoiceKey).limit(1).get();
+      if (matching.empty) return { duplicate: false, credited: false };
+      const paymentRef = matching.docs[0].ref;
+      return db.runTransaction(async transaction => {
+        const snap = await transaction.get(paymentRef);
+        if (!snap.exists || snap.data().status !== 'pending') {
+          return { duplicate: true, credited: false };
+        }
+        if (state === 'completed') {
+          const userRef = users.doc(snap.data().userId);
+          const userSnap = await transaction.get(userRef);
+          const packAmounts = { 'sc-sm': 500, 'sc-bg': 1200, 'sc-xl': 3000 };
+          const amount = packAmounts[snap.data().itemId] || 0;
+          transaction.update(paymentRef, { status: 'completed', completedAt: new Date() });
+          if (amount > 0) {
+            transaction.set(userRef, { coins: (userSnap.data()?.coins ?? STARTING_COINS) + amount }, { merge: true });
+          }
+          return { duplicate: false, credited: amount > 0 };
+        }
+        if (state === 'failed') {
+          transaction.update(paymentRef, { status: 'failed' });
+        }
+        return { duplicate: false, credited: false };
+      });
     }
   };
 }

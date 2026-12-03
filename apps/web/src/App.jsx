@@ -9,9 +9,11 @@ import { LobbyScreen } from './components/LobbyScreen.jsx';
 import { ProfileTab } from './components/ProfileTab.jsx';
 import { ShopTab } from './components/ShopTab.jsx';
 import { Toast } from './components/Toast.jsx';
+import { chooseAiMoveAsync } from './services/ai.js';
 import { api, getGuestToken, setGuestToken } from './services/api.js';
 import { playGameSound, startAudio, stopMusic } from './services/audio.js';
-import { auth, firebaseConfigured } from './services/firebase.js';
+import { auth } from './services/firebase.js';
+import { loadPracticeStats, recordPracticeGame } from './services/practiceStats.js';
 import { connectSocket } from './services/socket.js';
 
 export default function App() {
@@ -23,6 +25,7 @@ export default function App() {
   const [screen, setScreen] = useState('home');
   const [tab, setTab] = useState('game');
   const [game, setGame] = useState(null);
+  const [undoStack, setUndoStack] = useState([]);
   const [gameId, setGameId] = useState(null);
   const [moveSeq, setMoveSeq] = useState(0);
   const [player, setPlayer] = useState(1);
@@ -36,6 +39,7 @@ export default function App() {
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
   const [leaderboard, setLeaderboard] = useState([]);
+  const [practiceStats, setPracticeStats] = useState(() => loadPracticeStats());
 
   const [skin, setSkin] = useState(() => localStorage.getItem('stonepit_skin') || 'wood');
   const [musicTrack, setMusicTrack] = useState(() => localStorage.getItem('stonepit_music') || 'savanna');
@@ -173,34 +177,24 @@ export default function App() {
     setAnimatedPit(null);
     setGameMode('local');
     setGame(createGame());
+    setUndoStack([]);
     setGameId(null);
     setPlayers(null);
     setPlayer(1);
     setScreen('game');
   }
 
-  async function startAi() {
+  function startAi() {
     activateAudio();
-    setBusy(true);
-    try {
-      const { game: newGame } = await api('/api/games', {
-        method: 'POST',
-        body: JSON.stringify({ difficulty })
-      });
-      animationRun.current++;
-      setAnimatedPit(null);
-      setGame(newGame.state);
-      setGameId(newGame.id);
-      setMoveSeq(newGame.moveSeq || 0);
-      setGameMode('ai');
-      setPlayers(null);
-      setPlayer(1);
-      setScreen('game');
-    } catch (error) {
-      showError(error);
-    } finally {
-      setBusy(false);
-    }
+    animationRun.current++;
+    setAnimatedPit(null);
+    setGameMode('ai');
+    setGame(createGame());
+    setUndoStack([]);
+    setGameId(null);
+    setPlayers(null);
+    setPlayer(1);
+    setScreen('game');
   }
 
   async function openSocketConnection() {
@@ -247,6 +241,7 @@ export default function App() {
             setPlayers(response.game.players || null);
             setGameMode('online');
             setGame(response.game.state);
+            setUndoStack([]);
             setRoomCode(response.game.roomCode);
             setScreen('lobby');
           }
@@ -275,6 +270,7 @@ export default function App() {
             setPlayers(response.game.players || null);
             setGameMode('online');
             setGame(response.game.state);
+            setUndoStack([]);
             setRoomCode(response.game.roomCode);
             setScreen('game');
           }
@@ -293,22 +289,25 @@ export default function App() {
     setBusy(true);
     try {
       if (gameMode === 'ai') {
-        const { game: updated, moves } = await api(`/api/games/${gameId}/moves`, {
-          method: 'POST',
-          body: JSON.stringify({ pit })
-        });
-        let animatedState = game;
-        for (const move of moves) {
-          animatedState = await animateMove(animatedState, move.pit, move.player);
-          if (move.player === 1 && moves.length > 1) {
-            await new Promise(resolve => setTimeout(resolve, 450));
+        const snapshotBeforeTurn = structuredClone(game);
+        let updated = await animateMove(game, pit, 1);
+        if (updated.status !== 'finished') {
+          const [aiPit] = await Promise.all([
+            chooseAiMoveAsync(updated, difficulty),
+            new Promise(resolve => setTimeout(resolve, 360))
+          ]);
+          if (aiPit !== null) {
+            updated = await animateMove(updated, aiPit, 2);
           }
         }
-        setGame(updated.state);
-        setMoveSeq(updated.moveSeq || 0);
+        setUndoStack(prev => [...prev, snapshotBeforeTurn]);
+        setGame(updated);
         if (updated.status === 'finished') {
-          const { user: refreshed } = await api('/api/me');
-          setUser(refreshed);
+          setPracticeStats(recordPracticeGame({
+            won: updated.scores[1] > updated.scores[2],
+            draw: updated.scores[1] === updated.scores[2],
+            captured: updated.captured[1]
+          }));
         }
       } else if (gameMode === 'online') {
         await new Promise(resolve => {
@@ -318,7 +317,10 @@ export default function App() {
           });
         });
       } else {
-        setGame(await animateMove(game, pit, game.currentPlayer));
+        const snapshotBeforeTurn = structuredClone(game);
+        const updated = await animateMove(game, pit, game.currentPlayer);
+        setUndoStack(prev => [...prev, snapshotBeforeTurn]);
+        setGame(updated);
       }
     } catch (error) {
       showError(error);
@@ -327,12 +329,22 @@ export default function App() {
     }
   }
 
+  function handleUndo() {
+    if (busy || gameMode === 'online' || undoStack.length === 0) return;
+    animationRun.current++;
+    setAnimatedPit(null);
+    const previous = undoStack[undoStack.length - 1];
+    setUndoStack(prev => prev.slice(0, -1));
+    setGame(previous);
+  }
+
   function playAgain() {
     if (gameMode === 'ai') return startAi();
     if (gameMode === 'local') return startLocal();
     socket?.disconnect();
     setSocket(null);
     setGame(null);
+    setUndoStack([]);
     setScreen('home');
   }
 
@@ -367,6 +379,7 @@ export default function App() {
     if (auth) signOut(auth).catch(showError);
     setUser(null);
     setGame(null);
+    setUndoStack([]);
     setScreen('home');
     setTab('game');
   }
@@ -410,18 +423,21 @@ export default function App() {
         user={user}
         skin={skin}
         busy={busy}
+        canUndo={undoStack.length > 0}
         animatedPit={animatedPit}
         musicTrack={musicTrack}
         soundEnabled={soundEnabled}
         notice={notice}
         onAudioChange={changeAudioSettings}
         onMove={makeMove}
+        onUndo={handleUndo}
         onExit={() => {
           animationRun.current++;
           setAnimatedPit(null);
           stopMusic();
           socket?.disconnect();
           setSocket(null);
+          setUndoStack([]);
           setScreen('home');
         }}
         onAgain={playAgain}
@@ -467,6 +483,7 @@ export default function App() {
       {tab === 'game' && (
         <HomeScreen
           user={user}
+          practiceStats={practiceStats}
           screen={screen}
           setScreen={setScreen}
           difficulty={difficulty}
@@ -498,6 +515,7 @@ export default function App() {
       {tab === 'profile' && (
         <ProfileTab
           user={user}
+          practiceStats={practiceStats}
           onSave={async details => {
             try {
               const result = await api('/api/me', { method: 'PATCH', body: JSON.stringify(details) });
