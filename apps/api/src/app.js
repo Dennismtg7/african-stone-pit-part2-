@@ -24,7 +24,12 @@ export function createApp({
   isProduction = process.env.NODE_ENV === 'production',
   guestRateLimit,
   reconnectGraceMs,
-  rematchTtlMs
+  waitingGraceMs,
+  rematchTtlMs,
+  roomCreateRateLimit,
+  roomJoinRateLimit,
+  pingInterval = process.env.SOCKET_PING_INTERVAL_MS ? Number(process.env.SOCKET_PING_INTERVAL_MS) : undefined,
+  pingTimeout = process.env.SOCKET_PING_TIMEOUT_MS ? Number(process.env.SOCKET_PING_TIMEOUT_MS) : undefined
 } = {}) {
   const app = express();
   if (isProduction) {
@@ -37,7 +42,10 @@ export function createApp({
     }
   };
 
-  const io = new Server(server, { cors: corsOptions });
+  const ioOptions = { cors: corsOptions };
+  if (Number.isFinite(pingInterval)) ioOptions.pingInterval = pingInterval;
+  if (Number.isFinite(pingTimeout)) ioOptions.pingTimeout = pingTimeout;
+  const io = new Server(server, ioOptions);
   const authService = createAuthService({ store, firebaseEnabled });
 
   app.use(cors(corsOptions));
@@ -49,7 +57,12 @@ export function createApp({
   app.get('/api/health', async (_req, res) => {
     try {
       const health = await store.healthCheck();
-      res.json({ ...health, mode: store.mode, firebaseConfigured: firebaseEnabled });
+      res.json({
+        ...health,
+        mode: store.mode,
+        firebaseConfigured: firebaseEnabled,
+        paymentsEnabled: store.mode === 'firestore'
+      });
     } catch (error) {
       console.error('Health check failed:', error);
       res.status(503).json({ status: 'error', database: 'unavailable' });
@@ -69,7 +82,14 @@ export function createApp({
   });
 
   io.use(authService.socketAuth);
-  const cleanupSockets = installGameSockets(io, { store, reconnectGraceMs, rematchTtlMs });
+  const cleanupSockets = installGameSockets(io, {
+    store,
+    reconnectGraceMs,
+    waitingGraceMs,
+    rematchTtlMs,
+    roomCreateRateLimit,
+    roomJoinRateLimit
+  });
   if (typeof store.setOnExpire === 'function') {
     store.setOnExpire(expiredGameId => cleanupSockets.clearForGame(expiredGameId));
   }

@@ -113,15 +113,17 @@ try {
   log('Building production web bundle...');
   execSync('npm run build', { cwd: repoDir, stdio: 'inherit' });
 
-  log(`Starting test API server on port ${API_PORT} (RECONNECT_GRACE_MS=3500)...`);
+  log(`Starting test API server on port ${API_PORT} (RECONNECT_GRACE_MS=4500)...`);
   apiProc = spawn(process.execPath, ['apps/api/src/server.js'], {
     cwd: repoDir,
     env: {
       ...process.env,
       PORT: String(API_PORT),
       WEB_ORIGIN: WEB_URL,
-      RECONNECT_GRACE_MS: '3500',
+      RECONNECT_GRACE_MS: '4500',
       REMATCH_TTL_MS: '4000',
+      SOCKET_PING_INTERVAL_MS: '800',
+      SOCKET_PING_TIMEOUT_MS: '1000',
       NODE_ENV: 'test'
     },
     stdio: 'pipe'
@@ -154,6 +156,13 @@ try {
   const ctx2 = await browser.newContext({ viewport: { width: 360, height: 740 }, isMobile: true, hasTouch: true });
   const p1 = await ctx1.newPage();
   const p2 = await ctx2.newPage();
+  const p2RejoinFrames = [];
+  p2.on('websocket', ws => {
+    ws.on('framesent', data => {
+      const payload = String(data.payload || '');
+      if (payload.includes('room:rejoin')) p2RejoinFrames.push(payload);
+    });
+  });
   for (const [label, pg] of [['P1', p1], ['P2', p2]]) {
     pg.on('console', m => { if (m.type() === 'error') consoleErrors.push(`${label}: ${m.text()}`); });
     pg.on('pageerror', e => pageErrors.push(`${label}: ${e.message}`));
@@ -266,6 +275,30 @@ try {
   await p1.screenshot({ path: path.join(artifactsDir, 'midgame-reconnected.png'), fullPage: true });
   log('Mid-game disconnect countdown & timely reconnect verified.');
 
+  // Offline auto-reconnect via context.setOffline(true/false) with NO page reload
+  log('Testing offline auto-reconnect (setOffline true -> false, no reload)...');
+  p2RejoinFrames.length = 0;
+  await ctx2.setOffline(true);
+  await p1.waitForSelector('.presence-banner', { timeout: 6000 });
+  const offlineCountdownText = await p1.textContent('.presence-banner');
+  assert.match(offlineCountdownText, /Opponent disconnected/i);
+  await p1.screenshot({ path: path.join(artifactsDir, 'offline-disconnect-countdown.png'), fullPage: true });
+
+  await ctx2.setOffline(false);
+  await p1.waitForSelector('.presence-banner', { state: 'detached', timeout: 8000 });
+  for (let wait = 0; wait < 40 && p2RejoinFrames.length === 0; wait++) {
+    await new Promise(r => setTimeout(r, 100));
+  }
+  assert.ok(p2RejoinFrames.length >= 1, 'Expected P2 socket connect handler to emit room:rejoin automatically');
+
+  // Resume play on the exact same match without reloading either tab
+  await p1.locator('.pit.pit-active').first().click();
+  await p2.waitForSelector('.pit.pit-active', { timeout: 8000 });
+  await p2.locator('.pit.pit-active').first().click();
+  await p1.waitForSelector('.pit.pit-active', { timeout: 8000 });
+  await p1.screenshot({ path: path.join(artifactsDir, 'offline-auto-reconnected.png'), fullPage: true });
+  log('Offline auto-reconnect (setOffline true/false), room:rejoin on connect, countdown clear & resumed play verified.');
+
   // 4. Second-tab takeover + resign with confirm
   log('Scenario 4: Second-tab takeover and resign with confirm...');
   const p1Tab2 = await ctx1.newPage();
@@ -297,9 +330,9 @@ try {
   await p2.click('button:has-text("Join room")');
   await p2.waitForSelector('.board[data-perspective="2"]');
 
-  // Drop P2 past 3500ms grace period
+  // Drop P2 past 4500ms grace period
   await p2.goto('about:blank');
-  await p1Tab2.waitForSelector('.game-over:has-text("did not reconnect in time")', { timeout: 8000 });
+  await p1Tab2.waitForSelector('.game-over:has-text("did not reconnect in time")', { timeout: 10000 });
   await p1Tab2.screenshot({ path: path.join(artifactsDir, 'disconnect-timeout-forfeit.png'), fullPage: true });
   log('Disconnect timeout forfeit verified.');
 

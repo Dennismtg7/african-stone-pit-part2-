@@ -33,6 +33,7 @@ export function publicGame(data) {
     winner: data.winner ?? null,
     forfeitBy: data.forfeitBy ?? null,
     endReason: data.endReason ?? null,
+    awarded: data.awarded ?? null,
     state: data.state
   };
 }

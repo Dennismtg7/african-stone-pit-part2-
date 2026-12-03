@@ -19,7 +19,6 @@ export function createMemoryStore({
   const users = new Map();
   const games = new Map();
   const gameLocks = new Map();
-  const processedInvoices = new Map();
 
   function buildUser(id, data) {
     const wins = data.wins || 0;
@@ -84,6 +83,7 @@ export function createMemoryStore({
 
   return {
     mode: 'memory',
+    waitingTtlMs,
 
     setOnExpire(fn) {
       expireListener = fn;
@@ -129,6 +129,7 @@ export function createMemoryStore({
 
     async getLeaderboard(limit = 50) {
       return Array.from(users.values())
+        .filter(user => !user.isGuest)
         .map(user => ({
           name: user.name,
           avatar: user.avatar,
@@ -139,6 +140,17 @@ export function createMemoryStore({
         }))
         .sort((a, b) => b.points - a.points)
         .slice(0, limit);
+    },
+
+    async findOpenGamesByUser(userId) {
+      sweepExpiredGames();
+      const open = [];
+      for (const game of games.values()) {
+        if (game.status !== 'finished' && (game.player1Id === userId || game.player2Id === userId)) {
+          open.push(structuredClone(game));
+        }
+      }
+      return open;
     },
 
     async createGame(id, gameData) {
@@ -204,21 +216,8 @@ export function createMemoryStore({
       games.delete(gameId);
     },
 
-    async recordWebhookPayment({ invoiceId, state, userId, coinAmount = 0 }) {
-      const key = String(invoiceId || '');
-      if (!key) return { duplicate: false, credited: false };
-      if (processedInvoices.has(key)) {
-        return { duplicate: true, credited: false };
-      }
-      processedInvoices.set(key, state);
-      if (state === 'completed' && userId && coinAmount > 0) {
-        const user = users.get(userId);
-        if (user) {
-          user.coins = (user.coins ?? STARTING_COINS) + coinAmount;
-          return { duplicate: false, credited: true };
-        }
-      }
-      return { duplicate: false, credited: false };
+    async recordWebhookPayment() {
+      return { disabled: true, duplicate: false, credited: false };
     }
   };
 }

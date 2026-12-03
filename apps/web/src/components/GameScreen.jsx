@@ -258,8 +258,11 @@ export function GameScreen({
       ? `${playerNames[matchOutcome.forfeitBy]} did not reconnect in time (forfeit).`
       : matchOutcome?.endReason === 'abandoned'
         ? 'Both players disconnected — match abandoned with no forfeit awarded.'
-        : null;
+        : matchOutcome?.endReason === 'max_plies'
+          ? '200-ply move limit reached — remaining stones swept to owners.'
+          : null;
 
+  const forfeitEnd = ['resign', 'disconnect_timeout', 'abandoned'].includes(matchOutcome?.endReason);
   const hasVotedRematch = Boolean(rematchState?.votes?.includes(player));
   const opponentVotedRematch = Boolean(rematchState?.votes?.includes(player === 1 ? 2 : 1));
 
@@ -419,7 +422,7 @@ export function GameScreen({
         <div>
           <strong>1. Chain:</strong> Landing on a pit with stones picks them up and keeps sowing counter-clockwise.{' '}
           <strong>2. Capture:</strong> Landing in an empty inner pit facing a non-empty opponent inner pit steals their entire column.{' '}
-          <strong>3. Turn End & Cap:</strong> Landing in an empty outer pit ends the turn (a 256-chain safety cap also ends the turn cleanly with stones kept in place).
+          <strong>3. Turn End &amp; Limits:</strong> Landing in an empty outer pit ends the turn (a 256-chain safety cap stops endless relays cleanly, and matches reaching 200 plies sweep remaining stones to owners).
         </div>
       </section>
 
@@ -442,7 +445,12 @@ export function GameScreen({
       {game.status === 'finished' && (
         <div className="game-over panel" role="region" aria-label="Match result">
           <h2>{resultHeadline}</h2>
-          {forfeitNote && <p className="muted">{forfeitNote}</p>}
+          {forfeitNote && (
+            <p className="muted">
+              {forfeitNote}
+              {forfeitEnd && matchOutcome?.awarded === false ? ' No ranked points or coins awarded for early forfeit.' : ''}
+            </p>
+          )}
           <p className="result-scores">
             <strong>{playerNames[1]}: {game.scores[1]} pts</strong> (captured {game.captured[1]}) ·{' '}
             <strong>{playerNames[2]}: {game.scores[2]} pts</strong> (captured {game.captured[2]})
@@ -464,7 +472,7 @@ export function GameScreen({
               <button
                 type="button"
                 className="primary"
-                disabled={hasVotedRematch || Boolean(forfeitNote)}
+                disabled={hasVotedRematch || forfeitEnd}
                 onClick={onRematch}
               >
                 {hasVotedRematch ? '⏳ Rematch Requested' : opponentVotedRematch ? '✓ Accept Rematch' : '↻ Rematch'}

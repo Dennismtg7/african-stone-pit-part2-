@@ -12,6 +12,16 @@ export const COIN_PACKS = new Map([
   ['sc-xl', { amount: 3000, price: 200 }]
 ]);
 
+export const MIN_FORFEIT_MOVES = 4;
+
+export function parsePaidCents(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const text = String(value).trim();
+  if (!/^\d+(?:\.\d{1,2})?$/.test(text)) return null;
+  const [whole, frac = ''] = text.split('.');
+  return Number(whole) * 100 + Number(frac.padEnd(2, '0'));
+}
+
 export function sanitizeNickname(raw) {
   return String(raw || '')
     .replace(/[\u0000-\u001F\u007F<>]/g, '')

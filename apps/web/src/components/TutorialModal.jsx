@@ -41,7 +41,7 @@ const TUTORIAL_STEPS = [
     title: '4. Turn End & Winning',
     instruction: 'Landing in an empty outer pit ends your turn. Empty all pits on either side to sweep remaining stones and win! Tap Pit 14 to finish.',
     targetPit: 13,
-    hint: '256-chain safety cap also ends a move cleanly with stones kept in place.',
+    hint: '256-chain cap ends endless loops cleanly; matches reaching 200 plies sweep stones to owners and finish.',
     buildState: () => makeTutorialStepState([0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0, 0, 0, 1, 0, 0], { 1: 18, 2: 14 })
   }
 ];

@@ -35,7 +35,7 @@ function saveActiveRoom(data) {
         localStorage.removeItem(ACTIVE_ROOM_KEY);
       }
     }
-  } catch {}
+  } catch { }
 }
 
 function loadActiveRoom() {
@@ -112,7 +112,7 @@ export default function App() {
       const next = { ...prev, ...patch };
       saveSettings(next);
       if ('musicTrack' in patch || 'soundEnabled' in patch) {
-        startAudio(next.musicTrack, next.soundEnabled).catch(() => {});
+        startAudio(next.musicTrack, next.soundEnabled).catch(() => { });
       }
       return next;
     });
@@ -120,7 +120,7 @@ export default function App() {
 
   async function animateMove(state, pit, movingPlayer, onFrameCaption) {
     const run = ++animationRun.current;
-    const { state: finalState, frames, chainCapped } = playMoveWithFrames(state, pit, movingPlayer);
+    const { state: finalState, frames, chainCapped, maxPliesReached } = playMoveWithFrames(state, pit, movingPlayer);
     const baseScale = settings.reducedMotion ? 0.35 : 1;
     // Scale down per-step delay on ultra-long chains so 100+ frame turns don't stall the UI
     const chainScale = frames.length > 24 ? Math.max(0.08, 24 / frames.length) : 1;
@@ -141,6 +141,8 @@ export default function App() {
       setAnimatedPit(null);
       if (chainCapped) {
         setNotice('256-chain safety cap reached — turn ended with stones kept in place.');
+      } else if (maxPliesReached) {
+        setNotice('200-ply move limit reached — remaining stones swept to owners.');
       }
       if (finalState.status === 'finished') {
         playGameSound('win');
@@ -258,7 +260,7 @@ export default function App() {
 
   async function startDemoMove() {
     dismissFirstLaunchOffer();
-    startAudio(settings.musicTrack, settings.soundEnabled).catch(() => {});
+    startAudio(settings.musicTrack, settings.soundEnabled).catch(() => { });
     animationRun.current++;
     setNotice('');
     const demoState = buildDemoBoard();
@@ -285,7 +287,7 @@ export default function App() {
   }
 
   function startLocal() {
-    startAudio(settings.musicTrack, settings.soundEnabled).catch(() => {});
+    startAudio(settings.musicTrack, settings.soundEnabled).catch(() => { });
     animationRun.current++;
     setNotice('');
     setAnimatedPit(null);
@@ -301,7 +303,7 @@ export default function App() {
   }
 
   function startAi() {
-    startAudio(settings.musicTrack, settings.soundEnabled).catch(() => {});
+    startAudio(settings.musicTrack, settings.soundEnabled).catch(() => { });
     animationRun.current++;
     setNotice('');
     setAnimatedPit(null);
@@ -325,29 +327,36 @@ export default function App() {
   }
 
   async function openSocketConnection() {
-    startAudio(settings.musicTrack, settings.soundEnabled).catch(() => {});
+    startAudio(settings.musicTrack, settings.soundEnabled).catch(() => { });
     socket?.disconnect();
     const connection = await connectSocket();
     connection.on('connect_error', error => showError(error));
 
-    // Automatically rejoin seat on Socket.IO reconnect
-    connection.io.on('reconnect', () => {
-      if (gameIdRef.current) {
-        connection.emit('room:rejoin', { gameId: gameIdRef.current }, res => {
-          if (res?.ok) {
-            animationRun.current++;
-            setAnimatedPit(null);
-            setBusy(false);
-            setSupersededMessage('');
-            setGame(res.game.state);
-            setMoveSeq(res.game.moveSeq || 0);
-            setPlayers(res.game.players || null);
-            setMatchOutcome({ winner: res.game.winner, forfeitBy: res.game.forfeitBy, endReason: res.game.endReason });
-            setOpponentDeadlineMs(res.presence?.deadlineMs || null);
-            setRematchState(res.rematch || null);
-          }
-        });
-      }
+    // Rejoin active seat on every Socket.IO connect event (initial or auto-reconnect)
+    connection.on('connect', () => {
+      const currentGameId = gameIdRef.current;
+      if (!currentGameId) return;
+      connection.emit('room:rejoin', { gameId: currentGameId }, res => {
+        if (res?.ok) {
+          animationRun.current++;
+          setAnimatedPit(null);
+          setBusy(false);
+          setSupersededMessage('');
+          serverGameRef.current = res.game.state;
+          moveSeqRef.current = res.game.moveSeq || 0;
+          setGame(res.game.state);
+          setMoveSeq(res.game.moveSeq || 0);
+          setPlayers(res.game.players || null);
+          setMatchOutcome({
+            winner: res.game.winner ?? null,
+            forfeitBy: res.game.forfeitBy ?? null,
+            endReason: res.game.endReason ?? null,
+            awarded: res.game.awarded ?? null
+          });
+          setOpponentDeadlineMs(res.presence?.deadlineMs || null);
+          setRematchState(res.rematch || null);
+        }
+      });
     });
 
     connection.on('room:superseded', ({ message }) => {
@@ -385,7 +394,8 @@ export default function App() {
       setMatchOutcome({
         winner: nextGame.winner ?? null,
         forfeitBy: nextGame.forfeitBy ?? null,
-        endReason: nextGame.endReason ?? null
+        endReason: nextGame.endReason ?? null,
+        awarded: nextGame.awarded ?? null
       });
       if (rematchStarted) {
         setRematchState(null);
@@ -416,7 +426,7 @@ export default function App() {
               setBusy(false);
             }
             if (nextGame.status === 'finished') {
-              api('/api/me').then(({ user: refreshed }) => setUser(refreshed)).catch(() => {});
+              api('/api/me').then(({ user: refreshed }) => setUser(refreshed)).catch(() => { });
             }
           });
       } else {
@@ -428,7 +438,7 @@ export default function App() {
           setNotice('256-chain safety cap reached — turn ended with stones kept in place.');
         }
         if (nextGame.status === 'finished') {
-          api('/api/me').then(({ user: refreshed }) => setUser(refreshed)).catch(() => {});
+          api('/api/me').then(({ user: refreshed }) => setUser(refreshed)).catch(() => { });
         }
       }
     });
@@ -455,6 +465,7 @@ export default function App() {
         setMoveSeq(response.game.moveSeq || 0);
         moveSeqRef.current = response.game.moveSeq || 0;
         serverGameRef.current = response.game.state;
+        gameIdRef.current = response.game.id;
         setPlayer(response.player);
         setPlayers(response.game.players || null);
         setGameMode('online');
@@ -462,7 +473,8 @@ export default function App() {
         setMatchOutcome({
           winner: response.game.winner ?? null,
           forfeitBy: response.game.forfeitBy ?? null,
-          endReason: response.game.endReason ?? null
+          endReason: response.game.endReason ?? null,
+          awarded: response.game.awarded ?? null
         });
         setRoomCode(response.game.roomCode || '');
         saveActiveRoom({ gameId: response.game.id, roomCode: response.game.roomCode || '', player: response.player });
@@ -477,6 +489,8 @@ export default function App() {
   async function createOnlineRoom() {
     setBusy(true);
     try {
+      gameIdRef.current = null;
+      setGameId(null);
       const connection = await openSocketConnection();
       await new Promise(resolve => {
         connection.emit('room:create', response => {
@@ -485,6 +499,7 @@ export default function App() {
           } else {
             setNotice('');
             setSupersededMessage('');
+            gameIdRef.current = response.game.id;
             setGameId(response.game.id);
             setMoveSeq(response.game.moveSeq || 0);
             moveSeqRef.current = response.game.moveSeq || 0;
@@ -493,7 +508,7 @@ export default function App() {
             setPlayers(response.game.players || null);
             setGameMode('online');
             setGame(response.game.state);
-            setMatchOutcome({ winner: null, forfeitBy: null, endReason: null });
+            setMatchOutcome({ winner: null, forfeitBy: null, endReason: null, awarded: null });
             setOpponentDeadlineMs(null);
             setRematchState(null);
             setUndoStack([]);
@@ -514,6 +529,8 @@ export default function App() {
   async function joinOnlineRoom() {
     setBusy(true);
     try {
+      gameIdRef.current = null;
+      setGameId(null);
       const connection = await openSocketConnection();
       await new Promise(resolve => {
         connection.emit('room:join', { code: roomEntry }, response => {
@@ -522,6 +539,7 @@ export default function App() {
           } else {
             setNotice('');
             setSupersededMessage('');
+            gameIdRef.current = response.game.id;
             setGameId(response.game.id);
             setMoveSeq(response.game.moveSeq || 0);
             moveSeqRef.current = response.game.moveSeq || 0;
@@ -530,7 +548,7 @@ export default function App() {
             setPlayers(response.game.players || null);
             setGameMode('online');
             setGame(response.game.state);
-            setMatchOutcome({ winner: null, forfeitBy: null, endReason: null });
+            setMatchOutcome({ winner: null, forfeitBy: null, endReason: null, awarded: null });
             setOpponentDeadlineMs(null);
             setRematchState(null);
             setUndoStack([]);
@@ -636,6 +654,9 @@ export default function App() {
       socket?.disconnect();
     }
     saveActiveRoom(null);
+    gameIdRef.current = null;
+    serverGameRef.current = null;
+    moveSeqRef.current = 0;
     setSocket(null);
     setGame(null);
     setGameId(null);

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chooseAiMove, createGame, getCaptureColumn, PLAYER_PITS, playMove, playMoveWithFrames } from './index.js';
+import fs from 'node:fs';
+import { chooseAiMove, createGame, getCaptureColumn, MAX_PLIES, PLAYER_PITS, playMove, playMoveWithFrames } from './index.js';
 
 test('new game starts with three stones in every pit', () => {
   const state = createGame();
@@ -148,4 +149,56 @@ test('does not mutate the input game state on playMove or playMoveWithFrames', (
   playMove(state, 12, 1);
   playMoveWithFrames(state, 12, 1);
   assert.deepEqual(state, snapshot);
+});
+
+test('README worked chain and capture example matches playMoveWithFrames output', () => {
+  const readmeText = fs.readFileSync(new URL('../../README.md', import.meta.url), 'utf8');
+  assert.equal(readmeText.includes('Pit 16'), false);
+  assert.match(readmeText, /200-ply/);
+
+  const state = createGame();
+  state.pits.forEach(pit => { pit.count = 0; });
+  state.pits[12].count = 2;
+  state.pits[14].count = 1;
+  state.pits[7].count = 3;
+  state.pits[3].count = 2;
+  state.pits[4].count = 1;
+
+  const outcome = playMoveWithFrames(state, 12, 1);
+  assert.deepEqual(
+    outcome.frames.map(frame => `${frame.type}@${frame.pit}`),
+    ['pick@12', 'sow@13', 'sow@14', 'chain@14', 'pick@14', 'sow@15', 'sow@11', 'capture@11', 'turn@null']
+  );
+  assert.equal(outcome.state.pits[7].count, 0);
+  assert.equal(outcome.state.pits[3].count, 0);
+  assert.equal(outcome.state.pits[4].count, 1);
+  assert.deepEqual(outcome.state.scores, { 1: 5, 2: 0 });
+  assert.deepEqual(outcome.state.captured, { 1: 5, 2: 0 });
+  assert.equal(outcome.state.currentPlayer, 2);
+  assert.equal(outcome.state.status, 'active');
+});
+
+test('maximum-ply limit sweeps remaining stones to owners and finishes the game', () => {
+  const state = createGame();
+  state.pits.forEach(pit => { pit.count = 0; });
+  state.pits[12].count = 1;
+  state.pits[8].count = 4;
+  state.pits[0].count = 2;
+  state.pits[4].count = 3;
+  state.plies = MAX_PLIES - 2;
+  state.currentPlayer = 1;
+
+  // Ply MAX_PLIES - 1 stays active
+  const mid = playMove(state, 12, 1);
+  assert.equal(mid.plies, MAX_PLIES - 1);
+  assert.equal(mid.status, 'active');
+  assert.equal(mid.currentPlayer, 2);
+
+  // Ply MAX_PLIES sweeps stones on both sides to their owners and finishes
+  const finalOutcome = playMoveWithFrames(mid, 0, 2);
+  assert.equal(finalOutcome.maxPliesReached, true);
+  assert.equal(finalOutcome.state.plies, MAX_PLIES);
+  assert.equal(finalOutcome.state.status, 'finished');
+  assert.ok(finalOutcome.state.pits.every(pit => pit.count === 0));
+  assert.deepEqual(finalOutcome.state.scores, { 1: 5, 2: 5 });
 });

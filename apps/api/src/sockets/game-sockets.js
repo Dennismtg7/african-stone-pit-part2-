@@ -1,26 +1,43 @@
-import { randomUUID } from 'node:crypto';
+import { randomInt, randomUUID } from 'node:crypto';
 import { createGame, playMoveWithFrames } from '@stonepit/game';
-import { ALLOWED_STICKERS } from '../constants.js';
+import { ALLOWED_STICKERS, MIN_FORFEIT_MOVES } from '../constants.js';
 import { buildAwards, publicGame } from '../routes/game-routes.js';
 
 function generateRoomCode() {
   const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
   let code = '';
   for (let i = 0; i < 6; i++) {
-    code += alphabet[Math.floor(Math.random() * alphabet.length)];
+    code += alphabet[randomInt(0, alphabet.length)];
   }
   return code;
+}
+
+function isRateLimited(hitsMap, key, { windowMs = 60_000, max = 10 } = {}) {
+  const now = Date.now();
+  const recent = (hitsMap.get(key) || []).filter(ts => now - ts < windowMs);
+  if (recent.length >= max) {
+    hitsMap.set(key, recent);
+    return true;
+  }
+  recent.push(now);
+  hitsMap.set(key, recent);
+  return false;
 }
 
 export function installGameSockets(io, {
   store,
   reconnectGraceMs = Number(process.env.RECONNECT_GRACE_MS || 45_000),
-  rematchTtlMs = Number(process.env.REMATCH_TTL_MS || 30_000)
+  waitingGraceMs = Number(process.env.WAITING_RECONNECT_GRACE_MS || 180_000),
+  rematchTtlMs = Number(process.env.REMATCH_TTL_MS || 30_000),
+  roomCreateRateLimit = { windowMs: 60_000, max: 6 },
+  roomJoinRateLimit = { windowMs: 60_000, max: 12 }
 } = {}) {
   const disconnectTimers = new Map(); // `${gameId}:${player}` -> { timer, deadlineMs }
   const rematchState = new Map();     // gameId -> { votes: Set<number>, timer, expiresAt }
   const activeSockets = new Map();    // userId -> Set<socket>
   const stickerHits = new Map();      // userId -> number[]
+  const roomCreateHits = new Map();   // userId -> number[]
+  const roomJoinHits = new Map();     // userId -> number[]
 
   function clearDisconnectTimer(gameId, player) {
     const key = `${gameId}:${player}`;
@@ -80,6 +97,7 @@ export function installGameSockets(io, {
       if (!current || current.mode !== 'online' || current.status !== 'active') return null;
       const otherId = otherPlayer === 1 ? current.player1Id : current.player2Id;
       const bothDisconnected = reason === 'disconnect_timeout' && !hasActiveSocketInRoom(otherId, gameId);
+      const awarded = !bothDisconnected && (current.moveSeq || 0) >= MIN_FORFEIT_MOVES;
       const nextState = { ...current.state, status: 'finished' };
       const next = {
         ...current,
@@ -88,19 +106,39 @@ export function installGameSockets(io, {
         winner: bothDisconnected ? null : otherPlayer,
         forfeitBy: bothDisconnected ? null : forfeitingPlayer,
         endReason: bothDisconnected ? 'abandoned' : reason,
+        awarded,
         updatedAt: new Date()
       };
-      if (!bothDisconnected) {
-        tx.awardPlayers(buildAwards(current, nextState, otherPlayer));
-      }
-      tx.updateGame(next);
-      return next;
-    });
+        if (awarded) {
+          tx.awardPlayers(buildAwards(current, nextState, otherPlayer));
+        }
+        tx.updateGame(next);
+        return next;
+      });
     if (finished) {
       io.to(gameId).emit('room:presence', { disconnectedPlayer: null, deadlineMs: null });
       io.to(gameId).emit('game:state', { game: publicGame(finished) });
     }
     return finished;
+  }
+
+  function startActiveDisconnectTimer(gameId, seat) {
+    clearDisconnectTimer(gameId, seat);
+    const deadlineMs = Date.now() + reconnectGraceMs;
+    const timer = setTimeout(() => {
+      forfeitGame(gameId, seat, 'disconnect_timeout').catch(() => { });
+    }, reconnectGraceMs);
+    timer.unref?.();
+    disconnectTimers.set(`${gameId}:${seat}`, { timer, deadlineMs });
+  }
+
+  function detachUserSocketsFromRoom(userId, gameId) {
+    const set = activeSockets.get(userId);
+    if (!set) return;
+    for (const s of set) {
+      if (s.rooms.has(gameId)) s.leave(gameId);
+      if (s.data.gameId === gameId) s.data.gameId = null;
+    }
   }
 
   function cancelRematch(gameId, reason) {
@@ -125,8 +163,25 @@ export function installGameSockets(io, {
       };
     }
 
-    socket.on('room:create', async (ack = () => {}) => {
+    socket.on('room:create', async (ack = () => { }) => {
       try {
+        if (isRateLimited(roomCreateHits, userId, roomCreateRateLimit)) {
+          return ack({ error: 'Creating rooms too fast. Wait a moment and try again.' });
+        }
+
+        const openGames = ((await store.findOpenGamesByUser?.(userId)) || []).filter(g => g.mode === 'online');
+        const activeMatch = openGames.find(g => g.status === 'active');
+        if (activeMatch) {
+          return ack({ error: 'You already have an active match in progress' });
+        }
+        for (const stale of openGames) {
+          if (stale.status === 'waiting' && stale.player1Id === userId) {
+            clearAllTimersForGame(stale.id);
+            detachUserSocketsFromRoom(userId, stale.id);
+            await store.deleteGame(stale.id);
+          }
+        }
+
         const player1 = await getPlayerInfo();
         let roomCode = generateRoomCode();
         for (let attempt = 0; attempt < 5; attempt++) {
@@ -147,6 +202,7 @@ export function installGameSockets(io, {
           winner: null,
           forfeitBy: null,
           endReason: null,
+          awarded: null,
           state: createGame(),
           createdAt: new Date(),
           updatedAt: new Date()
@@ -160,8 +216,22 @@ export function installGameSockets(io, {
       }
     });
 
-    socket.on('room:join', async ({ code } = {}, ack = () => {}) => {
+    socket.on('room:join', async ({ code } = {}, ack = () => { }) => {
       try {
+        if (isRateLimited(roomJoinHits, userId, roomJoinRateLimit)) {
+          return ack({ error: 'Joining rooms too fast. Wait a moment and try again.' });
+        }
+
+        const openGames = ((await store.findOpenGamesByUser?.(userId)) || []).filter(g => g.mode === 'online');
+        if (openGames.length > 0) {
+          const hasActive = openGames.some(g => g.status === 'active');
+          return ack({
+            error: hasActive
+              ? 'Finish or leave your active match before joining another room'
+              : 'Leave your waiting room before joining another match'
+          });
+        }
+
         const matching = await store.findWaitingGameByCode(code);
         if (!matching) return ack({ error: 'Room is unavailable' });
         const player2 = await getPlayerInfo();
@@ -179,18 +249,23 @@ export function installGameSockets(io, {
           tx.updateGame(next);
           return next;
         });
+        clearDisconnectTimer(game.id, 1);
         socket.join(game.id);
         socket.data.gameId = game.id;
         supersedeOlderTabs(userId, game.id, socket);
         const payload = { game: publicGame(game) };
         ack({ ...payload, player: 2 });
         io.to(game.id).emit('game:state', payload);
+        if (!hasActiveSocketInRoom(game.player1Id, game.id)) {
+          startActiveDisconnectTimer(game.id, 1);
+          io.to(game.id).emit('room:presence', getPresencePayload(game.id));
+        }
       } catch (error) {
         ack({ error: error.message || 'Could not join that room' });
       }
     });
 
-    socket.on('room:rejoin', async ({ gameId } = {}, ack = () => {}) => {
+    socket.on('room:rejoin', async ({ gameId } = {}, ack = () => { }) => {
       try {
         const cleanId = String(gameId || '');
         if (!cleanId) return ack({ error: 'Invalid room' });
@@ -221,7 +296,7 @@ export function installGameSockets(io, {
       }
     });
 
-    socket.on('room:leave', async ({ gameId } = {}, ack = () => {}) => {
+    socket.on('room:leave', async ({ gameId } = {}, ack = () => { }) => {
       try {
         const cleanId = String(gameId || socket.data.gameId || '');
         if (!cleanId) return ack({ ok: true });
@@ -254,7 +329,7 @@ export function installGameSockets(io, {
       }
     });
 
-    socket.on('game:move', async ({ gameId, pit, moveSeq } = {}, ack = () => {}) => {
+    socket.on('game:move', async ({ gameId, pit, moveSeq } = {}, ack = () => { }) => {
       try {
         const cleanId = String(gameId || '');
         if (!socket.rooms.has(cleanId)) {
@@ -274,7 +349,7 @@ export function installGameSockets(io, {
           const expectedPlayerId = current.state.currentPlayer === 1 ? current.player1Id : current.player2Id;
           if (expectedPlayerId !== userId) throw new Error('It is not your turn');
           const player = current.state.currentPlayer;
-          const { state: nextGameState, chainCapped } = playMoveWithFrames(current.state, pit, player);
+          const { state: nextGameState, chainCapped, maxPliesReached } = playMoveWithFrames(current.state, pit, player);
           const status = nextGameState.status === 'finished' ? 'finished' : 'active';
           const nextMoveSeq = (current.moveSeq || 0) + 1;
           const winner = status === 'finished'
@@ -287,7 +362,8 @@ export function installGameSockets(io, {
             state: nextGameState,
             status,
             winner,
-            endReason: status === 'finished' ? 'completed' : null,
+            endReason: status === 'finished' ? (maxPliesReached ? 'max_plies' : 'completed') : null,
+            awarded: status === 'finished' ? true : null,
             moveSeq: nextMoveSeq,
             updatedAt: new Date()
           };
@@ -313,34 +389,30 @@ export function installGameSockets(io, {
       }
     });
 
-    socket.on('game:sticker', async ({ gameId, emoji } = {}, ack = () => {}) => {
+    socket.on('game:sticker', async ({ gameId, emoji } = {}, ack = () => { }) => {
       try {
         const cleanEmoji = String(emoji || '');
         if (!ALLOWED_STICKERS.has(cleanEmoji)) {
           return ack({ error: 'Unsupported sticker' });
         }
-        const now = Date.now();
-        const recent = (stickerHits.get(userId) || []).filter(ts => now - ts < 10_000);
-        if (recent.length >= 5) {
-          return ack({ error: 'Sending stickers too fast' });
+          if (isRateLimited(stickerHits, userId, { windowMs: 10_000, max: 5 })) {
+            return ack({ error: 'Sending stickers too fast' });
+          }
+
+          const game = await store.getGame(String(gameId || ''));
+          if (!game || game.mode !== 'online') return ack({ error: 'Game not found' });
+          const seat = game.player1Id === userId ? 1 : game.player2Id === userId ? 2 : null;
+          if (!seat) return ack({ error: 'Not a participant' });
+
+          const sender = game.players?.[seat]?.name || socket.data.userName || 'Opponent';
+          socket.to(game.id).emit('game:sticker', { emoji: cleanEmoji, player: seat, sender });
+          ack({ ok: true });
+        } catch (error) {
+          ack({ error: error.message || 'Sticker failed' });
         }
-        recent.push(now);
-        stickerHits.set(userId, recent);
+      });
 
-        const game = await store.getGame(String(gameId || ''));
-        if (!game || game.mode !== 'online') return ack({ error: 'Game not found' });
-        const seat = game.player1Id === userId ? 1 : game.player2Id === userId ? 2 : null;
-        if (!seat) return ack({ error: 'Not a participant' });
-
-        const sender = game.players?.[seat]?.name || socket.data.userName || 'Opponent';
-        socket.to(game.id).emit('game:sticker', { emoji: cleanEmoji, player: seat, sender });
-        ack({ ok: true });
-      } catch (error) {
-        ack({ error: error.message || 'Sticker failed' });
-      }
-    });
-
-    socket.on('game:rematch', async ({ gameId } = {}, ack = () => {}) => {
+    socket.on('game:rematch', async ({ gameId } = {}, ack = () => { }) => {
       try {
         const cleanId = String(gameId || '');
         const game = await store.getGame(cleanId);
@@ -423,8 +495,31 @@ export function installGameSockets(io, {
         if (!seat) return;
 
         if (game.status === 'waiting' && seat === 1) {
-          clearAllTimersForGame(gameId);
-          await store.deleteGame(gameId);
+          clearDisconnectTimer(gameId, 1);
+          const waitingTtlMs = Number(process.env.WAITING_ROOM_TTL_MS || store.waitingTtlMs || 15 * 60 * 1000);
+          const updatedAtMs = new Date(game.updatedAt || game.createdAt || Date.now()).getTime();
+          const remainingTtlMs = Math.max(0, waitingTtlMs - Math.max(0, Date.now() - updatedAtMs));
+          const effectiveGraceMs = Math.min(waitingGraceMs, remainingTtlMs);
+          if (effectiveGraceMs <= 0) {
+            clearAllTimersForGame(gameId);
+            await store.deleteGame(gameId);
+            return;
+          }
+          const deadlineMs = Date.now() + effectiveGraceMs;
+          const timer = setTimeout(async () => {
+            disconnectTimers.delete(`${gameId}:1`);
+            try {
+              const latest = await store.getGame(gameId);
+              if (latest && latest.mode === 'online' && latest.status === 'waiting' && !hasActiveSocketInRoom(latest.player1Id, gameId)) {
+                clearAllTimersForGame(gameId);
+                await store.deleteGame(gameId);
+              }
+            } catch {
+              // Ignore cleanup errors
+            }
+          }, effectiveGraceMs);
+          timer.unref?.();
+          disconnectTimers.set(`${gameId}:1`, { timer, deadlineMs });
           return;
         }
 
@@ -434,13 +529,7 @@ export function installGameSockets(io, {
         }
 
         if (game.status === 'active') {
-          clearDisconnectTimer(gameId, seat);
-          const deadlineMs = Date.now() + reconnectGraceMs;
-          const timer = setTimeout(() => {
-            forfeitGame(gameId, seat, 'disconnect_timeout').catch(() => {});
-          }, reconnectGraceMs);
-          timer.unref?.();
-          disconnectTimers.set(`${gameId}:${seat}`, { timer, deadlineMs });
+          startActiveDisconnectTimer(gameId, seat);
           io.to(gameId).emit('room:presence', getPresencePayload(gameId));
         }
       } catch {

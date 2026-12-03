@@ -3,6 +3,8 @@ export const PLAYER_PITS = {
   2: [7, 6, 5, 4, 0, 1, 2, 3]
 };
 
+export const MAX_PLIES = 200;
+
 const innerPits = new Set([4, 5, 6, 7, 8, 9, 10, 11]);
 
 export function createGame() {
@@ -11,6 +13,7 @@ export function createGame() {
     scores: { 1: 0, 2: 0 },
     captured: { 1: 0, 2: 0 },
     currentPlayer: 1,
+    plies: 0,
     status: 'active'
   };
 }
@@ -21,10 +24,11 @@ export function getCaptureColumn(pit) {
   return null;
 }
 
-function finishIfEmpty(state) {
+function finishIfOver(state) {
   const side1Empty = PLAYER_PITS[1].every(index => state.pits[index].count === 0);
   const side2Empty = PLAYER_PITS[2].every(index => state.pits[index].count === 0);
-  if (!side1Empty && !side2Empty) return false;
+  const maxPliesReached = !side1Empty && !side2Empty && state.plies >= MAX_PLIES;
+  if (!side1Empty && !side2Empty && !maxPliesReached) return { finished: false, maxPliesReached: false };
   for (const player of [1, 2]) {
     for (const index of PLAYER_PITS[player]) {
       state.scores[player] += state.pits[index].count;
@@ -32,7 +36,7 @@ function finishIfEmpty(state) {
     }
   }
   state.status = 'finished';
-  return true;
+  return { finished: true, maxPliesReached };
 }
 
 function playMoveInternal(current, pit, player, frames, meta = null) {
@@ -42,6 +46,7 @@ function playMoveInternal(current, pit, player, frames, meta = null) {
   }
 
   const state = structuredClone(current);
+  state.plies = (state.plies || 0) + 1;
   const recordFrame = (index, type) => {
     if (frames) frames.push({ state: structuredClone(state), pit: index, type });
   };
@@ -88,7 +93,9 @@ function playMoveInternal(current, pit, player, frames, meta = null) {
     break;
   }
 
-  if (!finishIfEmpty(state)) state.currentPlayer = player === 1 ? 2 : 1;
+  const endCheck = finishIfOver(state);
+  if (meta && endCheck.maxPliesReached) meta.maxPliesReached = true;
+  if (!endCheck.finished) state.currentPlayer = player === 1 ? 2 : 1;
   recordFrame(null, 'turn');
   return state;
 }
@@ -99,9 +106,9 @@ export function playMove(current, pit, player = current.currentPlayer) {
 
 export function playMoveWithFrames(current, pit, player = current.currentPlayer) {
   const frames = [];
-  const meta = { chainCapped: false };
+  const meta = { chainCapped: false, maxPliesReached: false };
   const state = playMoveInternal(current, pit, player, frames, meta);
-  return { state, frames, chainCapped: meta.chainCapped };
+  return { state, frames, chainCapped: meta.chainCapped, maxPliesReached: meta.maxPliesReached };
 }
 
 export function chooseAiMove(state, difficulty = 'easy') {

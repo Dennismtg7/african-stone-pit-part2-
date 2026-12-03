@@ -1,10 +1,81 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import { createHmac } from 'node:crypto';
 import { createGame, PLAYER_PITS } from '@stonepit/game';
 import { io as createClient } from 'socket.io-client';
 import { createApp } from './app.js';
+import { MIN_FORFEIT_MOVES } from './constants.js';
+import { createFirestoreStore } from './store/firestore-store.js';
 import { createMemoryStore } from './store/memory-store.js';
+
+function createFakeFirestore() {
+  const collections = new Map();
+  const ensureCol = name => {
+    if (!collections.has(name)) collections.set(name, new Map());
+    return collections.get(name);
+  };
+  const makeDocRef = (colName, docId) => ({
+    id: docId,
+    async get() {
+      const data = ensureCol(colName).get(docId);
+      return { exists: Boolean(data), id: docId, data: () => (data ? structuredClone(data) : undefined) };
+    },
+    async create(data) {
+      const col = ensureCol(colName);
+      if (col.has(docId)) throw new Error(`Document ${colName}/${docId} already exists`);
+      col.set(docId, structuredClone(data));
+    },
+    async set(data, options = {}) {
+      const col = ensureCol(colName);
+      const prev = options.merge ? (col.get(docId) || {}) : {};
+      col.set(docId, structuredClone({ ...prev, ...data }));
+    },
+    async update(patch) {
+      const col = ensureCol(colName);
+      if (!col.has(docId)) throw new Error(`Document ${colName}/${docId} not found`);
+      col.set(docId, structuredClone({ ...col.get(docId), ...patch }));
+    }
+  });
+  const db = {
+    collection(colName) {
+      const buildQuery = (queries = [], order = null, lim = null) => ({
+        doc: id => makeDocRef(colName, id),
+        where: (field, op, val) => buildQuery([...queries, [field, op, val]], order, lim),
+        orderBy: (field, dir = 'asc') => buildQuery(queries, [field, dir], lim),
+        limit: n => buildQuery(queries, order, n),
+        async get() {
+          let items = Array.from(ensureCol(colName).entries()).map(([id, data]) => ({
+            id,
+            data: () => structuredClone(data),
+            ref: makeDocRef(colName, id),
+            _raw: data
+          }));
+          for (const [field, op, val] of queries) {
+            if (op === '==') items = items.filter(item => item._raw[field] === val);
+          }
+          if (order) {
+            const [field, dir] = order;
+            items.sort((a, b) => (dir === 'desc' ? (b._raw[field] || 0) - (a._raw[field] || 0) : (a._raw[field] || 0) - (b._raw[field] || 0)));
+          }
+          if (lim !== null) items = items.slice(0, lim);
+          return { empty: items.length === 0, docs: items };
+        }
+      });
+      return buildQuery();
+    },
+    async runTransaction(fn) {
+      const tx = {
+        get: ref => ref.get(),
+        create: (ref, data) => ref.create(data),
+        set: (ref, data, opts) => ref.set(data, opts),
+        update: (ref, patch) => ref.update(patch)
+      };
+      return fn(tx);
+    }
+  };
+  return db;
+}
 
 async function startTestServer({ storeOptions, appOptions } = {}) {
   const store = createMemoryStore(storeOptions);
@@ -651,62 +722,325 @@ test('enforces room cap and expires abandoned waiting rooms', async () => {
   assert.equal(await store.getGame('g1'), null);
 });
 
-test('payment webhook fails closed without secret, verifies raw HMAC, and is idempotent on replay', async () => {
+test('payments are disabled when running with the in-memory store', async () => {
   const prevSecret = process.env.INTASEND_WEBHOOK_SECRET;
-  const prevKey = process.env.INTASEND_SECRET_KEY;
-  delete process.env.INTASEND_WEBHOOK_SECRET;
-  delete process.env.INTASEND_SECRET_KEY;
-
-  const srvNoSecret = await startTestServer();
-  try {
-    const noSecretRes = await fetch(`${srvNoSecret.baseUrl}/api/payments/webhook`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ invoice_id: 'inv_0', state: 'completed' })
-    });
-    assert.equal(noSecretRes.status, 503);
-  } finally {
-    await srvNoSecret.close();
-  }
-
   process.env.INTASEND_WEBHOOK_SECRET = 'test-webhook-secret';
   const srv = await startTestServer();
   try {
-    const user = await srv.store.upsertUser('u_pay', { name: 'Buyer', avatar: '🦁' });
+    const res = await fetch(`${srv.baseUrl}/api/payments/webhook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ invoice_id: 'inv_mem', state: 'COMPLETE' })
+    });
+    assert.equal(res.status, 503);
+    const body = await res.json();
+    assert.match(body.error, /in-memory store/i);
+
+    const health = await (await fetch(`${srv.baseUrl}/api/health`)).json();
+    assert.equal(health.paymentsEnabled, false);
+  } finally {
+    if (prevSecret === undefined) delete process.env.INTASEND_WEBHOOK_SECRET;
+    else process.env.INTASEND_WEBHOOK_SECRET = prevSecret;
+    await srv.close();
+  }
+});
+
+test('Firestore payments: pending then COMPLETE credits once, duplicate COMPLETE credits once, wrong amount rejected, unknown state ignored', async () => {
+  const prevSecret = process.env.INTASEND_WEBHOOK_SECRET;
+  const prevKey = process.env.INTASEND_SECRET_KEY;
+  delete process.env.INTASEND_SECRET_KEY;
+
+  const db = createFakeFirestore();
+  const store = createFirestoreStore({ db });
+
+  // Fails closed without secret
+  delete process.env.INTASEND_WEBHOOK_SECRET;
+  const noSecretApp = createApp({ store, firebaseEnabled: true });
+  await new Promise(resolve => noSecretApp.server.listen(0, '127.0.0.1', resolve));
+  const noSecretUrl = `http://127.0.0.1:${noSecretApp.server.address().port}`;
+  try {
+    const noSecretRes = await fetch(`${noSecretUrl}/api/payments/webhook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ invoice_id: 'inv_0', state: 'COMPLETE' })
+    });
+    assert.equal(noSecretRes.status, 503);
+  } finally {
+    noSecretApp.cleanupSockets();
+    noSecretApp.io.close();
+    await new Promise(resolve => noSecretApp.server.close(resolve));
+  }
+
+  process.env.INTASEND_WEBHOOK_SECRET = 'test-webhook-secret';
+  const fsApp = createApp({ store, firebaseEnabled: true });
+  await new Promise(resolve => fsApp.server.listen(0, '127.0.0.1', resolve));
+  const baseUrl = `http://127.0.0.1:${fsApp.server.address().port}`;
+
+  const sendSignedWebhook = async bodyObj => {
+    const payload = JSON.stringify(bodyObj);
+    const sig = createHmac('sha256', 'test-webhook-secret').update(payload).digest('hex');
+    return fetch(`${baseUrl}/api/payments/webhook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-intasend-signature': sig },
+      body: payload
+    });
+  };
+
+  try {
+    const user = await store.upsertUser('u_pay', { name: 'Buyer', avatar: '🦁', isGuest: false });
     const startCoins = user.coins;
 
-    const payload = JSON.stringify({ invoice_id: 'inv_123', state: 'completed', userId: 'u_pay', itemId: 'sc-sm' });
-    const bad = await fetch(`${srv.baseUrl}/api/payments/webhook`, {
+    // Seed stored pending purchases (source of truth for coinAmount, userId, and price)
+    await db.collection('payments').doc('pay_1').create({
+      userId: 'u_pay',
+      itemId: 'sc-sm', // 500 coins for 50 KES
+      price: 50,
+      currency: 'KES',
+      status: 'pending',
+      providerInvoiceId: 'INV_OK_1'
+    });
+    await db.collection('payments').doc('pay_bad_amt').create({
+      userId: 'u_pay',
+      itemId: 'sc-xl', // 3000 coins for 200 KES
+      price: 200,
+      currency: 'KES',
+      status: 'pending',
+      providerInvoiceId: 'INV_BAD_AMT'
+    });
+
+    // Wrong HMAC rejected
+    const badSig = await fetch(`${baseUrl}/api/payments/webhook`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'x-intasend-signature': 'bad' },
-      body: payload
+      body: JSON.stringify({ invoice_id: 'INV_OK_1', state: 'COMPLETE', value: '50.00' })
     });
-    assert.equal(bad.status, 401);
+    assert.equal(badSig.status, 401);
 
-    const sig = createHmac('sha256', 'test-webhook-secret').update(payload).digest('hex');
-    const first = await fetch(`${srv.baseUrl}/api/payments/webhook`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-intasend-signature': sig },
-      body: payload
-    });
-    assert.equal(first.status, 200);
-    assert.deepEqual(await first.json(), { received: true, duplicate: false, credited: true });
-    assert.equal((await srv.store.getUser('u_pay')).coins, startCoins + 500);
+    // 1) Unknown state or wrong-case state ignored without marking invoice processed
+    const unknownRes = await sendSignedWebhook({ invoice_id: 'INV_OK_1', state: 'completed', value: '50.00' });
+    assert.equal(unknownRes.status, 200);
+    assert.equal((await unknownRes.json()).ignored, true);
+    assert.equal((await store.getUser('u_pay')).coins, startCoins);
+    assert.equal((await db.collection('processed_invoices').doc('INV_OK_1').get()).exists, false);
 
-    // Replayed webhook must not double-credit
-    const replay = await fetch(`${srv.baseUrl}/api/payments/webhook`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-intasend-signature': sig },
-      body: payload
+    // 2) PENDING then PROCESSING must NOT mark processed or credit coins
+    for (const nonFinal of ['PENDING', 'PROCESSING']) {
+      const res = await sendSignedWebhook({ invoice_id: 'INV_OK_1', state: nonFinal, value: '50.00' });
+      assert.equal(res.status, 200);
+      assert.equal((await res.json()).ignored, true);
+      assert.equal((await store.getUser('u_pay')).coins, startCoins);
+      assert.equal((await db.collection('processed_invoices').doc('INV_OK_1').get()).exists, false);
+    }
+
+    // 3) COMPLETE credits once from stored pending purchase (ignores webhook userId/itemId tampering)
+    const complete1 = await sendSignedWebhook({
+      invoice_id: 'INV_OK_1',
+      state: 'COMPLETE',
+      value: '50.00',
+      currency: 'KES',
+      userId: 'attacker',
+      itemId: 'sc-xl'
     });
-    assert.equal(replay.status, 200);
-    assert.deepEqual(await replay.json(), { received: true, duplicate: true, credited: false });
-    assert.equal((await srv.store.getUser('u_pay')).coins, startCoins + 500);
+    assert.equal(complete1.status, 200);
+    assert.deepEqual(await complete1.json(), { received: true, duplicate: false, credited: true, coinAmount: 500 });
+    assert.equal((await store.getUser('u_pay')).coins, startCoins + 500);
+    assert.equal((await db.collection('processed_invoices').doc('INV_OK_1').get()).exists, true);
+
+    // 4) Second COMPLETE on same invoice is idempotent and does not double-credit
+    const complete2 = await sendSignedWebhook({
+      invoice_id: 'INV_OK_1',
+      state: 'COMPLETE',
+      value: '50.00',
+      currency: 'KES'
+    });
+    assert.equal(complete2.status, 200);
+    assert.deepEqual(await complete2.json(), { received: true, duplicate: true, credited: false });
+    assert.equal((await store.getUser('u_pay')).coins, startCoins + 500);
+
+    // 5) Paid amount mismatch is rejected and never credits coins
+    const wrongAmt = await sendSignedWebhook({
+      invoice_id: 'INV_BAD_AMT',
+      state: 'COMPLETE',
+      value: '50.00',
+      currency: 'KES'
+    });
+    assert.equal(wrongAmt.status, 400);
+    const wrongBody = await wrongAmt.json();
+    assert.equal(wrongBody.rejected, true);
+    assert.equal(wrongBody.credited, false);
+    assert.equal((await store.getUser('u_pay')).coins, startCoins + 500);
+    assert.equal((await db.collection('processed_invoices').doc('INV_BAD_AMT').get()).exists, false);
   } finally {
     if (prevSecret === undefined) delete process.env.INTASEND_WEBHOOK_SECRET;
     else process.env.INTASEND_WEBHOOK_SECRET = prevSecret;
     if (prevKey === undefined) delete process.env.INTASEND_SECRET_KEY;
     else process.env.INTASEND_SECRET_KEY = prevKey;
+    fsApp.cleanupSockets();
+    fsApp.io.close();
+    await new Promise(resolve => fsApp.server.close(resolve));
+  }
+});
+
+test('waiting rooms keep seat on temporary host disconnect and clean up bounded by waiting TTL', async () => {
+  const srv = await startTestServer({
+    storeOptions: { waitingTtlMs: 220 },
+    appOptions: { waitingGraceMs: 120 }
+  });
+  let host;
+  let hostBack;
+  let joiner;
+  try {
+    host = await createGuestClient(srv.baseUrl, 'WaitHost');
+    joiner = await createGuestClient(srv.baseUrl, 'WaitJoin');
+
+    const created = await new Promise(resolve => host.socket.emit('room:create', resolve));
+    const gameId = created.game.id;
+    const roomCode = created.game.roomCode;
+
+    // Host disconnects temporarily -> room stays alive within grace period
+    host.socket.close();
+    await new Promise(resolve => setTimeout(resolve, 40));
+    assert.ok(await srv.store.findWaitingGameByCode(roomCode));
+
+    // Host rejoins via room:rejoin and keeps the room
+    hostBack = createClient(srv.baseUrl, { auth: { token: host.token }, transports: ['websocket'], reconnection: false });
+    await new Promise(resolve => hostBack.on('connect', resolve));
+    const rejoined = await new Promise(resolve => hostBack.emit('room:rejoin', { gameId }, resolve));
+    assert.equal(rejoined.ok, true);
+    assert.equal(rejoined.game.status, 'waiting');
+
+    // Past waiting grace period without rejoining, room is still still alive now then cleans up
+    await new Promise(resolve => setTimeout(resolve, 140));
+    assert.ok(await srv.store.findWaitingGameByCode(roomCode));
+
+    // Now drop again and let waiting grace period expire -> room deleted
+    hostBack.close();
+    await new Promise(resolve => setTimeout(resolve, 180));
+    assert.equal(await srv.store.findWaitingGameByCode(roomCode), null);
+  } finally {
+    host?.socket.close();
+    hostBack?.close();
+    joiner?.socket.close();
+    await srv.close();
+  }
+});
+
+test('waiting-room disconnect grace is bounded by remaining waiting TTL', async () => {
+  const srv = await startTestServer({
+    storeOptions: { waitingTtlMs: 80 },
+    appOptions: { waitingGraceMs: 60_000 }
+  });
+  let host;
+  try {
+    host = await createGuestClient(srv.baseUrl, 'BoundedHost');
+    const created = await new Promise(resolve => host.socket.emit('room:create', resolve));
+    host.socket.close();
+    await new Promise(resolve => setTimeout(resolve, 140));
+    assert.equal(await srv.store.getGame(created.game.id), null);
+  } finally {
+    host?.socket.close();
+    await srv.close();
+  }
+});
+
+test('enforces one open game per user, replaces stale waiting room, rate limits rooms, and uses crypto.randomInt', async () => {
+  const socketSrc = fs.readFileSync(new URL('./sockets/game-sockets.js', import.meta.url), 'utf8');
+  assert.match(socketSrc, /randomInt/);
+  assert.equal(socketSrc.includes('Math.random'), false);
+
+  const srv = await startTestServer({
+    appOptions: {
+      roomCreateRateLimit: { windowMs: 60_000, max: 3 },
+      roomJoinRateLimit: { windowMs: 60_000, max: 2 }
+    }
+  });
+  let u1;
+  let u2;
+  let u3;
+  try {
+    u1 = await createGuestClient(srv.baseUrl, 'AbuseOne');
+    u2 = await createGuestClient(srv.baseUrl, 'AbuseTwo');
+    u3 = await createGuestClient(srv.baseUrl, 'AbuseThree');
+
+    // Room 1 created -> replaced cleanly by Room 2 (one open room per user, replacing stale waiting room)
+    const r1 = await new Promise(resolve => u1.socket.emit('room:create', resolve));
+    assert.match(r1.game.roomCode, /^[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{6}$/);
+    const r2 = await new Promise(resolve => u1.socket.emit('room:create', resolve));
+    assert.equal(await srv.store.getGame(r1.game.id), null);
+    assert.ok(await srv.store.getGame(r2.game.id));
+
+    // User with waiting room cannot join another match until leaving their waiting room
+    const u3Room = await new Promise(resolve => u3.socket.emit('room:create', resolve));
+    const joinWithWaiting = await new Promise(resolve => u1.socket.emit('room:join', { code: u3Room.game.roomCode }, resolve));
+    assert.match(joinWithWaiting.error, /waiting room/i);
+
+    // Rate limit on room:join kicks in after max=2 calls
+    await new Promise(resolve => u1.socket.emit('room:join', { code: 'BAD111' }, resolve));
+    const joinLimited = await new Promise(resolve => u1.socket.emit('room:join', { code: 'BAD222' }, resolve));
+    assert.match(joinLimited.error, /too fast/i);
+
+    // Once u2 joins r2 (making it active), u1 cannot create a second room while match is active
+    const joined = await new Promise(resolve => u2.socket.emit('room:join', { code: r2.game.roomCode }, resolve));
+    assert.equal(joined.player, 2);
+    const blockedCreate = await new Promise(resolve => u1.socket.emit('room:create', resolve));
+    assert.match(blockedCreate.error, /active match/i);
+
+    // Rate limit on room:create kicks in after max=3 calls (on u3: 1 created above + 2 more = 3, 4th blocked)
+    await new Promise(resolve => u3.socket.emit('room:create', resolve));
+    await new Promise(resolve => u3.socket.emit('room:create', resolve));
+    const createLimited = await new Promise(resolve => u3.socket.emit('room:create', resolve));
+    assert.match(createLimited.error, /too fast/i);
+  } finally {
+    u1?.socket.close();
+    u2?.socket.close();
+    u3?.socket.close();
+    await srv.close();
+  }
+});
+
+test('leaderboard excludes guests and early forfeit before minimum moves awards no points or coins', async () => {
+  const srv = await startTestServer();
+  let c1;
+  let c2;
+  try {
+    await srv.store.upsertUser('reg_1', { name: 'RankedStar', avatar: '🦁', isGuest: false, wins: 2, points: 250 });
+    c1 = await createGuestClient(srv.baseUrl, 'GuestChamp');
+    c2 = await createGuestClient(srv.baseUrl, 'GuestRival');
+
+    // Early forfeit before MIN_FORFEIT_MOVES (moveSeq = 1 < 4) must NOT award coins/points/wins
+    const created = await new Promise(resolve => c1.socket.emit('room:create', resolve));
+    await new Promise(resolve => c2.socket.emit('room:join', { code: created.game.roomCode }, resolve));
+    const startCoins = (await srv.store.getUser(c1.user.id)).coins;
+    await new Promise(resolve => c1.socket.emit('game:move', { gameId: created.game.id, pit: 12, moveSeq: 0 }, resolve));
+
+    const earlyResign = await new Promise(resolve => c2.socket.emit('room:leave', { gameId: created.game.id }, resolve));
+    assert.equal(earlyResign.game.awarded, false);
+    const afterEarly = await srv.store.getUser(c1.user.id);
+    assert.equal(afterEarly.wins, 0);
+    assert.equal(afterEarly.points, 0);
+    assert.equal(afterEarly.coins, startCoins);
+
+    // Match with >= MIN_FORFEIT_MOVES (moveSeq >= 4) awards the forfeit win, points, and coins
+    const r2 = await new Promise(resolve => c1.socket.emit('room:create', resolve));
+    await new Promise(resolve => c2.socket.emit('room:join', { code: r2.game.roomCode }, resolve));
+    await srv.store.runGameTransaction(r2.game.id, async (current, tx) => {
+      tx.updateGame({ ...current, moveSeq: MIN_FORFEIT_MOVES });
+    });
+    const fullResign = await new Promise(resolve => c2.socket.emit('room:leave', { gameId: r2.game.id }, resolve));
+    assert.equal(fullResign.game.awarded, true);
+    const afterFull = await srv.store.getUser(c1.user.id);
+    assert.equal(afterFull.wins, 1);
+    assert.ok(afterFull.points >= 100);
+    assert.ok(afterFull.coins > startCoins);
+
+    // Even with points > 0, guest user must NEVER appear on /api/leaderboard
+    const lbRes = await fetch(`${srv.baseUrl}/api/leaderboard`);
+    const lb = await lbRes.json();
+    assert.ok(lb.players.some(p => p.name === 'RankedStar'));
+    assert.equal(lb.players.some(p => p.name === 'GuestChamp'), false);
+  } finally {
+    c1?.socket.close();
+    c2?.socket.close();
     await srv.close();
   }
 });
