@@ -99,11 +99,15 @@ export default function App() {
   const [paymentPhone, setPaymentPhone] = useState('');
   const [paymentId, setPaymentId] = useState('');
   const [paymentStatus, setPaymentStatus] = useState('');
+  const [paymentsEnabled, setPaymentsEnabled] = useState(false);
 
   useEffect(() => { gameRef.current = game; }, [game]);
   useEffect(() => { moveSeqRef.current = moveSeq; }, [moveSeq]);
   useEffect(() => { gameIdRef.current = gameId; }, [gameId]);
   useEffect(() => { muteStickersRef.current = settings.muteStickers; }, [settings.muteStickers]);
+  useEffect(() => {
+    api('/api/health').then(res => setPaymentsEnabled(Boolean(res?.paymentsEnabled))).catch(() => setPaymentsEnabled(false));
+  }, []);
 
   const showError = error => setNotice(error?.message || 'Something went wrong');
 
@@ -829,6 +833,7 @@ export default function App() {
       {tab === 'shop' && (
         <ShopTab
           user={user}
+          paymentsEnabled={paymentsEnabled}
           paymentPhone={paymentPhone}
           setPaymentPhone={setPaymentPhone}
           paymentStatus={paymentStatus}

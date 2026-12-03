@@ -466,6 +466,11 @@ export function GameScreen({
                     : 'Online ranked match completed.')
                 : 'Local Pass & Play match completed.'}
           </p>
+          {user?.isGuest && (
+            <p className="muted small guest-save-note">
+              Sign in to save progress and leaderboard rank.
+            </p>
+          )}
           <div className="modal-actions">
             <button type="button" className="secondary" onClick={onExit}>◀ Back to Menu</button>
             {gameMode === 'online' ? (

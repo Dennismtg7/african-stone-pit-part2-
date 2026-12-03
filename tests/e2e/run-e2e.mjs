@@ -173,6 +173,12 @@ try {
   await enterAsGuest(p1, WEB_URL, 'AlphaOne');
   await enterAsGuest(p2, WEB_URL, 'BetaTwo');
 
+  // Check Shop shows unavailable when payments are disabled (in-memory default)
+  await p1.click('button:has-text("Shop")');
+  await p1.waitForSelector('section[aria-label="Coin purchases unavailable"]');
+  assert.equal(await p1.locator('button:has-text("Pay with M-Pesa")').count(), 0);
+  await p1.click('button:has-text("Play")');
+
   await p1.click('button:has-text("Online")');
   await p1.click('button:has-text("Create room")');
   await p1.waitForSelector('.room-code');
@@ -227,6 +233,8 @@ try {
   await playMatchToEnd(p1, p2);
   await p1.waitForSelector('.game-over', { timeout: 15000 });
   await p2.waitForSelector('.game-over', { timeout: 15000 });
+  await p1.waitForSelector('.game-over:has-text("Sign in to save progress")', { timeout: 5000 });
+  await p2.waitForSelector('.game-over:has-text("Sign in to save progress")', { timeout: 5000 });
   await p1.screenshot({ path: path.join(artifactsDir, 'match1-p1-result.png'), fullPage: true });
   await p2.screenshot({ path: path.join(artifactsDir, 'match1-p2-result.png'), fullPage: true });
   log('Match 1 completed to win screen on both clients.');

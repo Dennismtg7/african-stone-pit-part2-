@@ -28,6 +28,8 @@ export function createApp({
   rematchTtlMs,
   roomCreateRateLimit,
   roomJoinRateLimit,
+  rateLimitPruneIntervalMs,
+  now,
   pingInterval = process.env.SOCKET_PING_INTERVAL_MS ? Number(process.env.SOCKET_PING_INTERVAL_MS) : undefined,
   pingTimeout = process.env.SOCKET_PING_TIMEOUT_MS ? Number(process.env.SOCKET_PING_TIMEOUT_MS) : undefined
 } = {}) {
@@ -88,7 +90,9 @@ export function createApp({
     waitingGraceMs,
     rematchTtlMs,
     roomCreateRateLimit,
-    roomJoinRateLimit
+    roomJoinRateLimit,
+    rateLimitPruneIntervalMs,
+    now
   });
   if (typeof store.setOnExpire === 'function') {
     store.setOnExpire(expiredGameId => cleanupSockets.clearForGame(expiredGameId));

@@ -1,6 +1,21 @@
 import { COIN_PACKS } from '../constants.js';
 
-export function ShopTab({ user, paymentPhone, setPaymentPhone, paymentStatus, onBuyCoins }) {
+export function ShopTab({ user, paymentsEnabled = false, paymentPhone, setPaymentPhone, paymentStatus, onBuyCoins }) {
+  if (!paymentsEnabled) {
+    return (
+      <section className="home-content">
+        <p className="eyebrow">COSMETICS & COINS</p>
+        <h1>Coin shop</h1>
+        <section className="panel guest-prompt" aria-label="Coin purchases unavailable">
+          <h2>Coin purchases unavailable</h2>
+          <p className="muted">
+            M-Pesa coin purchases are currently unavailable on this server. Unlock table themes and cosmetics through wins and XP.
+          </p>
+        </section>
+      </section>
+    );
+  }
+
   if (user?.isGuest) {
     return (
       <section className="home-content">

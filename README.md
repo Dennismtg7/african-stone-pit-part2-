@@ -29,7 +29,13 @@ Firebase Auth, Cloud Firestore, and M-Pesa coin purchases are **optional** and e
 - `npm test` — runs game-rule, API, and web-logic unit tests.
 - `npm run build` — builds the web client (`apps/web/dist`).
 - `npm run test:e2e` — builds the production web app, launches the API (`RECONNECT_GRACE_MS=3500`) and `vite preview` on isolated test ports, runs two-browser Playwright multiplayer tests, saves artifacts to `e2e-artifacts/`, and tears down all processes cleanly.
+- `npm run audit:ci` — runs `npm audit --omit=dev --audit-level=critical` for CI dependency checks.
 - `npm run check` — runs build + unit tests.
+
+### Dependency Audit Note (`GHSA-37g9-w4hg-h9qr`)
+- Running `npm audit --omit=dev` reports high-severity advisory `GHSA-37g9-w4hg-h9qr` (`"ws: Memory exhaustion DoS via unbounded automatic pong responses"`, affecting `ws` `>= 8.0.0 < 8.23.0`: `"A malicious peer can flood the other peer with Ping frames while stopping reads, forcing it to buffer Pong frames that are automatically sent in response until memory is exhausted, leading to process termination due to OOM"`).
+- `npm update socket.io-client` keeps `socket.io-client@4.8.4`, whose transitive `engine.io-client@6.6.8` still specifies `ws@8.21.3` (no newer upstream `engine.io-client` release resolves it without a breaking downgrade to `socket.io-client@4.2.0`).
+- **Accepted Risk:** Root `overrides.ws` (`^8.23.1`) patches server `@stonepit/api` (`socket.io` -> `engine.io@6.6.13` & `socket.io-adapter@2.5.9`) to `ws@8.23.1`, and the client `@stonepit/web` Vite bundle uses native browser `WebSocket` (it never bundles or runs Node `ws`). CI gates production dependencies on critical advisories via `npm run audit:ci`.
 
 ## Rules of Stone Pit
 

@@ -11,6 +11,7 @@
     "build": "npm run build --workspace @stonepit/web",
     "test": "npm test --workspace @stonepit/game && npm test --workspace @stonepit/api && npm test --workspace @stonepit/web",
     "test:e2e": "node tests/e2e/run-e2e.mjs",
+    "audit:ci": "npm audit --omit=dev --audit-level=critical",
     "check": "npm run build && npm test"
   },
   "devDependencies": {

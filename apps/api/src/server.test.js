@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { createHmac } from 'node:crypto';
-import { createGame, PLAYER_PITS } from '@stonepit/game';
+import { createGame, MAX_PLIES, PLAYER_PITS } from '@stonepit/game';
 import { io as createClient } from 'socket.io-client';
 import { createApp } from './app.js';
 import { MIN_FORFEIT_MOVES } from './constants.js';
@@ -548,7 +548,8 @@ test('both players disconnecting abandons the match with no forfeit win awarded'
     assert.equal(finalGame.forfeitBy, null);
     assert.equal((await srv.store.getUser(c1.user.id)).wins, 0);
     assert.equal((await srv.store.getUser(c2.user.id)).wins, 0);
-    assert.deepEqual(srv.cleanupSockets.stats(), { disconnectTimers: 0, rematchTimers: 0 });
+    assert.equal(srv.cleanupSockets.stats().disconnectTimers, 0);
+    assert.equal(srv.cleanupSockets.stats().rematchTimers, 0);
   } finally {
     c1?.socket.close();
     c2?.socket.close();
@@ -588,7 +589,8 @@ test('all grace and rematch timers clear when a match finishes or expires', asyn
       c1.socket.emit('game:move', { gameId: created.game.id, pit: 8, moveSeq: 0 }, resolve)
     );
     assert.equal(moveAck.game.status, 'finished');
-    assert.deepEqual(srv.cleanupSockets.stats(), { disconnectTimers: 0, rematchTimers: 0 });
+    assert.equal(srv.cleanupSockets.stats().disconnectTimers, 0);
+    assert.equal(srv.cleanupSockets.stats().rematchTimers, 0);
 
     // Also verify room expiration clears timers
     const room2 = await new Promise(resolve => c1.socket.emit('room:create', resolve));
@@ -599,7 +601,8 @@ test('all grace and rematch timers clear when a match finishes or expires', asyn
     assert.equal(srv.cleanupSockets.stats().disconnectTimers, 1);
     fakeNow += 10_000;
     srv.store.sweepExpiredGames();
-    assert.deepEqual(srv.cleanupSockets.stats(), { disconnectTimers: 0, rematchTimers: 0 });
+    assert.equal(srv.cleanupSockets.stats().disconnectTimers, 0);
+    assert.equal(srv.cleanupSockets.stats().rematchTimers, 0);
   } finally {
     c1?.socket.close();
     c2?.socket.close();
@@ -1065,5 +1068,145 @@ test('production CORS rejects arbitrary LAN origin while non-production allows i
   } finally {
     await prodSrv.close();
     await devSrv.close();
+  }
+});
+
+test('prunes stickerHits, roomCreateHits, and roomJoinHits maps on periodic timer', async () => {
+  let fakeNow = 1_000_000;
+  const srv = await startTestServer({
+    appOptions: {
+      now: () => fakeNow,
+      rateLimitPruneIntervalMs: 30
+    }
+  });
+  let c1;
+  let c2;
+  try {
+    c1 = await createGuestClient(srv.baseUrl, 'PruneOne');
+    c2 = await createGuestClient(srv.baseUrl, 'PruneTwo');
+
+    const created = await new Promise(resolve => c1.socket.emit('room:create', resolve));
+    await new Promise(resolve => c2.socket.emit('room:join', { code: created.game.roomCode }, resolve));
+    await new Promise(resolve => c1.socket.emit('game:sticker', { gameId: created.game.id, emoji: '🔥' }, resolve));
+
+    assert.deepEqual(srv.cleanupSockets.stats().rateLimitKeys, {
+      sticker: 1,
+      roomCreate: 1,
+      roomJoin: 1
+    });
+
+    // Advance injected clock past all rate-limit windows (10s & 60s) and let periodic timer prune
+    fakeNow += 70_000;
+    await new Promise(resolve => setTimeout(resolve, 80));
+
+    assert.deepEqual(srv.cleanupSockets.stats().rateLimitKeys, {
+      sticker: 0,
+      roomCreate: 0,
+      roomJoin: 0
+    });
+  } finally {
+    c1?.socket.close();
+    c2?.socket.close();
+    await srv.close();
+  }
+});
+
+test('user whose game expired or was abandoned can immediately create or join a new room', async () => {
+  let fakeNow = 1_000_000;
+  const srv = await startTestServer({
+    storeOptions: { waitingTtlMs: 200, activeTtlMs: 200, now: () => fakeNow },
+    appOptions: { reconnectGraceMs: 80, waitingGraceMs: 5_000 }
+  });
+  let pA;
+  let pB;
+  let c3;
+  let pARec;
+  let pBRec;
+  try {
+    pA = await createGuestClient(srv.baseUrl, 'SameUserA');
+    pB = await createGuestClient(srv.baseUrl, 'SameUserB');
+    c3 = await createGuestClient(srv.baseUrl, 'RecycleThree');
+
+    // 1) Active match abandoned when both players disconnect past grace period
+    const rA = await new Promise(resolve => pA.socket.emit('room:create', resolve));
+    await new Promise(resolve => pB.socket.emit('room:join', { code: rA.game.roomCode }, resolve));
+    pA.socket.close();
+    pB.socket.close();
+    await new Promise(resolve => setTimeout(resolve, 160));
+    assert.equal((await srv.store.getGame(rA.game.id)).endReason, 'abandoned');
+
+    pARec = createClient(srv.baseUrl, { auth: { token: pA.token }, transports: ['websocket'], reconnection: false });
+    pBRec = createClient(srv.baseUrl, { auth: { token: pB.token }, transports: ['websocket'], reconnection: false });
+    await Promise.all([
+      new Promise(resolve => pARec.on('connect', resolve)),
+      new Promise(resolve => pBRec.on('connect', resolve))
+    ]);
+
+    const afterAbandonCreate = await new Promise(resolve => pARec.emit('room:create', resolve));
+    assert.ok(afterAbandonCreate.game.roomCode);
+    const afterAbandonJoin = await new Promise(resolve => pBRec.emit('room:join', { code: afterAbandonCreate.game.roomCode }, resolve));
+    assert.equal(afterAbandonJoin.player, 2);
+
+    // 2) Active match expires cleanly when clock passes activeTtlMs -> same users immediately create or join
+    fakeNow += 500;
+    srv.store.sweepExpiredGames();
+    assert.equal(await srv.store.getGame(afterAbandonCreate.game.id), null);
+
+    const c3Room = await new Promise(resolve => c3.socket.emit('room:create', resolve));
+    const afterExpireJoin = await new Promise(resolve => pBRec.emit('room:join', { code: c3Room.game.roomCode }, resolve));
+    assert.equal(afterExpireJoin.player, 2);
+    const afterExpireCreate = await new Promise(resolve => pARec.emit('room:create', resolve));
+    assert.ok(afterExpireCreate.game.roomCode);
+  } finally {
+    pA?.socket.close();
+    pB?.socket.close();
+    pARec?.close();
+    pBRec?.close();
+    c3?.socket.close();
+    await srv.close();
+  }
+});
+
+test('200-ply limit sweeps remaining stones to owners and finishes online match', async () => {
+  const srv = await startTestServer();
+  let c1;
+  let c2;
+  try {
+    c1 = await createGuestClient(srv.baseUrl, 'PlyOnlineOne');
+    c2 = await createGuestClient(srv.baseUrl, 'PlyOnlineTwo');
+
+    const created = await new Promise(resolve => c1.socket.emit('room:create', resolve));
+    await new Promise(resolve => c2.socket.emit('room:join', { code: created.game.roomCode }, resolve));
+
+    await srv.store.runGameTransaction(created.game.id, async (current, tx) => {
+      const state = createGame();
+      state.pits.forEach(p => { p.count = 0; });
+      state.pits[12].count = 1;
+      state.pits[8].count = 3;
+      state.pits[0].count = 2;
+      state.plies = MAX_PLIES - 1;
+      state.currentPlayer = 1;
+      tx.updateGame({ ...current, state });
+    });
+
+    const p2StatePromise = new Promise(resolve => c2.socket.once('game:state', resolve));
+    const moveAck = await new Promise(resolve =>
+      c1.socket.emit('game:move', { gameId: created.game.id, pit: 12, moveSeq: 0 }, resolve)
+    );
+    assert.equal(moveAck.ok, true);
+    assert.equal(moveAck.game.status, 'finished');
+    assert.equal(moveAck.game.endReason, 'max_plies');
+    assert.equal(moveAck.game.winner, 1);
+    assert.equal(moveAck.game.state.plies, MAX_PLIES);
+    assert.ok(moveAck.game.state.pits.every(p => p.count === 0));
+    assert.deepEqual(moveAck.game.state.scores, { 1: 4, 2: 2 });
+
+    const broadcast = await p2StatePromise;
+    assert.equal(broadcast.game.endReason, 'max_plies');
+    assert.equal(broadcast.game.status, 'finished');
+  } finally {
+    c1?.socket.close();
+    c2?.socket.close();
+    await srv.close();
   }
 });

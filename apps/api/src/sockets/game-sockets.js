@@ -12,16 +12,26 @@ function generateRoomCode() {
   return code;
 }
 
-function isRateLimited(hitsMap, key, { windowMs = 60_000, max = 10 } = {}) {
-  const now = Date.now();
-  const recent = (hitsMap.get(key) || []).filter(ts => now - ts < windowMs);
+function isRateLimited(hitsMap, key, { windowMs = 60_000, max = 10 } = {}, currentMs = Date.now()) {
+  const recent = (hitsMap.get(key) || []).filter(ts => currentMs - ts < windowMs);
   if (recent.length >= max) {
     hitsMap.set(key, recent);
     return true;
   }
-  recent.push(now);
+  recent.push(currentMs);
   hitsMap.set(key, recent);
   return false;
+}
+
+function pruneRateLimitMap(hitsMap, windowMs, currentMs) {
+  for (const [key, timestamps] of hitsMap.entries()) {
+    const recent = timestamps.filter(ts => currentMs - ts < windowMs);
+    if (recent.length === 0) {
+      hitsMap.delete(key);
+    } else if (recent.length !== timestamps.length) {
+      hitsMap.set(key, recent);
+    }
+  }
 }
 
 export function installGameSockets(io, {
@@ -30,7 +40,9 @@ export function installGameSockets(io, {
   waitingGraceMs = Number(process.env.WAITING_RECONNECT_GRACE_MS || 180_000),
   rematchTtlMs = Number(process.env.REMATCH_TTL_MS || 30_000),
   roomCreateRateLimit = { windowMs: 60_000, max: 6 },
-  roomJoinRateLimit = { windowMs: 60_000, max: 12 }
+  roomJoinRateLimit = { windowMs: 60_000, max: 12 },
+  rateLimitPruneIntervalMs = 60_000,
+  now = () => Date.now()
 } = {}) {
   const disconnectTimers = new Map(); // `${gameId}:${player}` -> { timer, deadlineMs }
   const rematchState = new Map();     // gameId -> { votes: Set<number>, timer, expiresAt }
@@ -38,6 +50,17 @@ export function installGameSockets(io, {
   const stickerHits = new Map();      // userId -> number[]
   const roomCreateHits = new Map();   // userId -> number[]
   const roomJoinHits = new Map();     // userId -> number[]
+  const stickerRateLimit = { windowMs: 10_000, max: 5 };
+
+  function pruneRateLimits() {
+    const currentMs = now();
+    pruneRateLimitMap(stickerHits, stickerRateLimit.windowMs, currentMs);
+    pruneRateLimitMap(roomCreateHits, roomCreateRateLimit.windowMs, currentMs);
+    pruneRateLimitMap(roomJoinHits, roomJoinRateLimit.windowMs, currentMs);
+  }
+
+  const rateLimitPruneTimer = setInterval(pruneRateLimits, rateLimitPruneIntervalMs);
+  rateLimitPruneTimer.unref?.();
 
   function clearDisconnectTimer(gameId, player) {
     const key = `${gameId}:${player}`;
@@ -165,7 +188,7 @@ export function installGameSockets(io, {
 
     socket.on('room:create', async (ack = () => { }) => {
       try {
-        if (isRateLimited(roomCreateHits, userId, roomCreateRateLimit)) {
+        if (isRateLimited(roomCreateHits, userId, roomCreateRateLimit, now())) {
           return ack({ error: 'Creating rooms too fast. Wait a moment and try again.' });
         }
 
@@ -218,7 +241,7 @@ export function installGameSockets(io, {
 
     socket.on('room:join', async ({ code } = {}, ack = () => { }) => {
       try {
-        if (isRateLimited(roomJoinHits, userId, roomJoinRateLimit)) {
+        if (isRateLimited(roomJoinHits, userId, roomJoinRateLimit, now())) {
           return ack({ error: 'Joining rooms too fast. Wait a moment and try again.' });
         }
 
@@ -395,9 +418,9 @@ export function installGameSockets(io, {
         if (!ALLOWED_STICKERS.has(cleanEmoji)) {
           return ack({ error: 'Unsupported sticker' });
         }
-          if (isRateLimited(stickerHits, userId, { windowMs: 10_000, max: 5 })) {
-            return ack({ error: 'Sending stickers too fast' });
-          }
+        if (isRateLimited(stickerHits, userId, stickerRateLimit, now())) {
+          return ack({ error: 'Sending stickers too fast' });
+        }
 
           const game = await store.getGame(String(gameId || ''));
           if (!game || game.mode !== 'online') return ack({ error: 'Game not found' });
@@ -539,6 +562,7 @@ export function installGameSockets(io, {
   });
 
   function cleanupSockets() {
+    clearInterval(rateLimitPruneTimer);
     for (const entry of disconnectTimers.values()) clearTimeout(entry.timer);
     disconnectTimers.clear();
     for (const entry of rematchState.values()) clearTimeout(entry.timer);
@@ -546,9 +570,15 @@ export function installGameSockets(io, {
   }
   cleanupSockets.stats = () => ({
     disconnectTimers: disconnectTimers.size,
-    rematchTimers: rematchState.size
+    rematchTimers: rematchState.size,
+    rateLimitKeys: {
+      sticker: stickerHits.size,
+      roomCreate: roomCreateHits.size,
+      roomJoin: roomJoinHits.size
+    }
   });
   cleanupSockets.clearForGame = clearAllTimersForGame;
+  cleanupSockets.pruneRateLimits = pruneRateLimits;
 
   return cleanupSockets;
 }

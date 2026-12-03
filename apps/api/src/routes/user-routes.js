@@ -1,21 +1,29 @@
 import { ALLOWED_AVATARS, sanitizeNickname } from '../constants.js';
 
-function createRateLimiter({ windowMs = 60_000, max = 20 } = {}) {
+function createRateLimiter({ windowMs = 60_000, max = 20, pruneIntervalMs = windowMs, now = () => Date.now() } = {}) {
   const hits = new Map();
+  const prune = () => {
+    const currentMs = now();
+    for (const [ip, timestamps] of hits.entries()) {
+      const recent = timestamps.filter(ts => currentMs - ts < windowMs);
+      if (recent.length === 0) hits.delete(ip);
+      else if (recent.length !== timestamps.length) hits.set(ip, recent);
+    }
+  };
+  const timer = setInterval(prune, pruneIntervalMs);
+  timer.unref?.();
+
   return (req, res, next) => {
     const key = req.ip || req.socket?.remoteAddress || 'unknown';
-    const now = Date.now();
-    const recent = (hits.get(key) || []).filter(ts => now - ts < windowMs);
+    const currentMs = now();
+    const recent = (hits.get(key) || []).filter(ts => currentMs - ts < windowMs);
     if (recent.length >= max) {
+      hits.set(key, recent);
       return res.status(429).json({ error: 'Too many guest sessions created. Wait a moment and try again.' });
     }
-    recent.push(now);
+    recent.push(currentMs);
     hits.set(key, recent);
-    if (hits.size > 1000) {
-      for (const [ip, timestamps] of hits.entries()) {
-        if (timestamps.every(ts => now - ts >= windowMs)) hits.delete(ip);
-      }
-    }
+    if (hits.size > 1000) prune();
     next();
   };
 }
