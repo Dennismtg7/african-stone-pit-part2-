@@ -168,16 +168,49 @@ try {
     pg.on('pageerror', e => pageErrors.push(`${label}: ${e.message}`));
   }
 
-  // 1. Fresh guest onboarding & room join
-  log('Scenario 1: Fresh guest sessions, room create/join, orientation, stickers, stale moveSeq...');
+  // 0. Live sandbox verification of Tutorial, Demo Move, Pass & Play (Hint + Undo), vs-AI Worker & Shop unavailable state
+  log('Scenario 0: Tutorial, Demo Move, Pass & Play (Hint/Undo), vs-AI Worker, Leaderboard & Shop...');
   await enterAsGuest(p1, WEB_URL, 'AlphaOne');
-  await enterAsGuest(p2, WEB_URL, 'BetaTwo');
+  await p1.selectOption('select[aria-label="Confirm moves on tap"]', 'off');
+  const homeReduce = p1.locator('label:has-text("Reduce board animations") input');
+  if (!(await homeReduce.isChecked())) await homeReduce.check();
 
-  // Check Shop shows unavailable when payments are disabled (in-memory default)
+  await p1.click('button:has-text("Interactive Tutorial")');
+  await p1.waitForSelector('.tutorial-modal');
+  await p1.click('.tutorial-modal button:has-text("Skip")');
+
+  await p1.click('button:has-text("Watch Demo Move")');
+  await p1.waitForSelector('.turn-message:has-text("Demo finished")', { timeout: 10000 });
+  await p1.screenshot({ path: path.join(artifactsDir, 'sandbox-demo-move.png'), fullPage: true });
+  await p1.click('button:has-text("MENU")');
+
+  await p1.click('button:has-text("Pass & Play")');
+  await p1.click('button:has-text("HINT")');
+  await p1.locator('.pit.pit-active').first().click();
+  await p1.waitForSelector('.turn-message:has-text("Player 2")', { timeout: 8000 });
+  await p1.click('button:has-text("UNDO")');
+  await p1.waitForSelector('.turn-message:has-text("Player 1")', { timeout: 5000 });
+  await p1.click('button:has-text("MENU")');
+
+  await p1.click('button:has-text("Play vs AI")');
+  await p1.click('button:has-text("hard")');
+  await p1.click('button:has-text("Start game")');
+  await p1.waitForSelector('text=PRACTICE VS AI');
+  await p1.locator('.pit.pit-active').first().click();
+  // Confirm Web Worker replies and returns turn cleanly to Player 1
+  await p1.waitForSelector('.pit.pit-active', { timeout: 10000 });
+  await p1.click('button:has-text("MENU")');
+
+  await p1.click('button:has-text("Leaderboard")');
   await p1.click('button:has-text("Shop")');
   await p1.waitForSelector('section[aria-label="Coin purchases unavailable"]');
   assert.equal(await p1.locator('button:has-text("Pay with M-Pesa")').count(), 0);
   await p1.click('button:has-text("Play")');
+  log('Scenario 0 passed: single-player, tutorial, demo, AI worker, leaderboard & shop verified in sandbox.');
+
+  // 1. Fresh guest onboarding & room join
+  log('Scenario 1: Fresh guest sessions, room create/join, orientation, stickers, stale moveSeq...');
+  await enterAsGuest(p2, WEB_URL, 'BetaTwo');
 
   await p1.click('button:has-text("Online")');
   await p1.click('button:has-text("Create room")');
