@@ -9,12 +9,25 @@ import { LobbyScreen } from './components/LobbyScreen.jsx';
 import { ProfileTab } from './components/ProfileTab.jsx';
 import { ShopTab } from './components/ShopTab.jsx';
 import { Toast } from './components/Toast.jsx';
+import { TutorialModal } from './components/TutorialModal.jsx';
 import { chooseAiMoveAsync } from './services/ai.js';
 import { api, getGuestToken, setGuestToken } from './services/api.js';
 import { playGameSound, startAudio, stopMusic } from './services/audio.js';
 import { auth } from './services/firebase.js';
+import { triggerHaptic } from './services/haptics.js';
 import { loadPracticeStats, recordPracticeGame } from './services/practiceStats.js';
+import { loadSettings, saveSettings } from './services/settings.js';
 import { connectSocket } from './services/socket.js';
+
+const TUTORIAL_SEEN_KEY = 'stonepit_tutorial_seen';
+
+function buildDemoBoard() {
+  const demo = createGame();
+  // Curated board so Pit 13 (index 12) sows 3 -> chains on Pit 16 (index 15, has 1) -> lands empty inner Pit 10 (index 9) -> captures column!
+  const counts = [2, 4, 2, 2, 2, 3, 2, 2, 1, 0, 2, 1, 3, 2, 2, 1];
+  demo.pits.forEach((pit, index) => { pit.count = counts[index]; });
+  return demo;
+}
 
 export default function App() {
   const [user, setUser] = useState(null);
@@ -36,35 +49,58 @@ export default function App() {
   const [roomEntry, setRoomEntry] = useState('');
   const [socket, setSocket] = useState(null);
   const [animatedPit, setAnimatedPit] = useState(null);
+  const [demoCaption, setDemoCaption] = useState('');
+  const [stickerFeed, setStickerFeed] = useState([]);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
   const [leaderboard, setLeaderboard] = useState([]);
   const [practiceStats, setPracticeStats] = useState(() => loadPracticeStats());
 
-  const [skin, setSkin] = useState(() => localStorage.getItem('stonepit_skin') || 'wood');
-  const [musicTrack, setMusicTrack] = useState(() => localStorage.getItem('stonepit_music') || 'savanna');
-  const [soundEnabled, setSoundEnabled] = useState(() => localStorage.getItem('stonepit_sound') !== 'false');
+  const [settings, setSettings] = useState(() => loadSettings());
+  const [tutorialOpen, setTutorialOpen] = useState(false);
+  const [showFirstLaunchOffer, setShowFirstLaunchOffer] = useState(
+    () => localStorage.getItem(TUTORIAL_SEEN_KEY) !== 'true'
+  );
+
   const [paymentPhone, setPaymentPhone] = useState('');
   const [paymentId, setPaymentId] = useState('');
   const [paymentStatus, setPaymentStatus] = useState('');
 
   const showError = error => setNotice(error?.message || 'Something went wrong');
 
-  async function animateMove(state, pit, movingPlayer) {
+  function updateSettings(patch) {
+    setSettings(prev => {
+      const next = { ...prev, ...patch };
+      saveSettings(next);
+      if ('musicTrack' in patch || 'soundEnabled' in patch) {
+        startAudio(next.musicTrack, next.soundEnabled).catch(() => {});
+      }
+      return next;
+    });
+  }
+
+  async function animateMove(state, pit, movingPlayer, onFrameCaption) {
     const run = ++animationRun.current;
     const { state: finalState, frames } = playMoveWithFrames(state, pit, movingPlayer);
+    const stepScale = settings.reducedMotion ? 0.35 : 1;
+
     for (const [index, frame] of frames.entries()) {
       if (animationRun.current !== run) return finalState;
       setGame(frame.state);
       setAnimatedPit({ pit: frame.pit, type: frame.type });
       playGameSound(frame.type, index);
-      const delay = frame.type === 'chain' ? 380 : frame.type === 'capture' ? 600 : frame.type === 'pick' ? 280 : 240;
-      await new Promise(resolve => setTimeout(resolve, delay));
+      triggerHaptic(frame.type, settings.hapticsEnabled);
+      if (onFrameCaption) onFrameCaption(frame);
+      const baseDelay = frame.type === 'chain' ? 420 : frame.type === 'capture' ? 620 : frame.type === 'pick' ? 300 : 250;
+      await new Promise(resolve => setTimeout(resolve, Math.round(baseDelay * stepScale)));
     }
     if (animationRun.current === run) {
       setGame(finalState);
       setAnimatedPit(null);
-      if (finalState.status === 'finished') playGameSound('win');
+      if (finalState.status === 'finished') {
+        playGameSound('win');
+        triggerHaptic('win', settings.hapticsEnabled);
+      }
     }
     return finalState;
   }
@@ -154,27 +190,48 @@ export default function App() {
     return () => { active = false; clearTimeout(timer); };
   }, [paymentId]);
 
-  function activateAudio(track = musicTrack, enabled = soundEnabled) {
-    startAudio(track, enabled).catch(() => {});
+  function dismissFirstLaunchOffer() {
+    localStorage.setItem(TUTORIAL_SEEN_KEY, 'true');
+    setShowFirstLaunchOffer(false);
   }
 
-  function changeAudioSettings(track, enabled) {
-    setMusicTrack(track);
-    setSoundEnabled(enabled);
-    localStorage.setItem('stonepit_music', track);
-    localStorage.setItem('stonepit_sound', String(enabled));
-    activateAudio(track, enabled);
+  function openTutorial() {
+    dismissFirstLaunchOffer();
+    setTutorialOpen(true);
   }
 
-  function chooseSkin(id) {
-    setSkin(id);
-    localStorage.setItem('stonepit_skin', id);
+  async function startDemoMove() {
+    dismissFirstLaunchOffer();
+    startAudio(settings.musicTrack, settings.soundEnabled).catch(() => {});
+    animationRun.current++;
+    const demoState = buildDemoBoard();
+    setGameMode('demo');
+    setGame(demoState);
+    setUndoStack([]);
+    setGameId(null);
+    setPlayers(null);
+    setPlayer(1);
+    setScreen('game');
+    setBusy(true);
+    setDemoCaption('Demo: Picking up 3 stones from Pit 13…');
+
+    await new Promise(resolve => setTimeout(resolve, 650));
+    await animateMove(demoState, 12, 1, frame => {
+      if (frame.type === 'pick') setDemoCaption(`Picked up stones from Pit ${frame.pit + 1}`);
+      else if (frame.type === 'sow') setDemoCaption(`Sowing counter-clockwise → Pit ${frame.pit + 1}`);
+      else if (frame.type === 'chain') setDemoCaption(`⛓ Chain at Pit ${frame.pit + 1}! Pit wasn't empty — keep sowing!`);
+      else if (frame.type === 'capture') setDemoCaption(`🎯 Empty inner Pit ${frame.pit + 1} captured the opposite column!`);
+      else if (frame.type === 'turn') setDemoCaption('Demo finished! Try a match or replay the Demo Move anytime.');
+    });
+    setBusy(false);
   }
 
   function startLocal() {
-    activateAudio();
+    startAudio(settings.musicTrack, settings.soundEnabled).catch(() => {});
     animationRun.current++;
+    setNotice('');
     setAnimatedPit(null);
+    setDemoCaption('');
     setGameMode('local');
     setGame(createGame());
     setUndoStack([]);
@@ -185,9 +242,11 @@ export default function App() {
   }
 
   function startAi() {
-    activateAudio();
+    startAudio(settings.musicTrack, settings.soundEnabled).catch(() => {});
     animationRun.current++;
+    setNotice('');
     setAnimatedPit(null);
+    setDemoCaption('');
     setGameMode('ai');
     setGame(createGame());
     setUndoStack([]);
@@ -198,7 +257,7 @@ export default function App() {
   }
 
   async function openSocketConnection() {
-    activateAudio();
+    startAudio(settings.musicTrack, settings.soundEnabled).catch(() => {});
     socket?.disconnect();
     const connection = await connectSocket();
     connection.on('connect_error', error => showError(error));
@@ -235,6 +294,7 @@ export default function App() {
           if (response.error) {
             showError(new Error(response.error));
           } else {
+            setNotice('');
             setGameId(response.game.id);
             setMoveSeq(response.game.moveSeq || 0);
             setPlayer(response.player);
@@ -264,6 +324,7 @@ export default function App() {
           if (response.error) {
             showError(new Error(response.error));
           } else {
+            setNotice('');
             setGameId(response.game.id);
             setMoveSeq(response.game.moveSeq || 0);
             setPlayer(response.player);
@@ -330,17 +391,35 @@ export default function App() {
   }
 
   function handleUndo() {
-    if (busy || gameMode === 'online' || undoStack.length === 0) return;
+    if (busy || gameMode === 'online' || gameMode === 'demo' || undoStack.length === 0) return;
     animationRun.current++;
     setAnimatedPit(null);
     const previous = undoStack[undoStack.length - 1];
     setUndoStack(prev => prev.slice(0, -1));
     setGame(previous);
+    triggerHaptic('tap', settings.hapticsEnabled);
+  }
+
+  function pushSticker(emoji, sender) {
+    const id = `${Date.now()}-${Math.random()}`;
+    setStickerFeed(prev => [...prev.slice(-2), { id, emoji, sender }]);
+    setTimeout(() => {
+      setStickerFeed(prev => prev.filter(item => item.id !== id));
+    }, 2800);
+  }
+
+  function sendSticker(emoji) {
+    triggerHaptic('tap', settings.hapticsEnabled);
+    pushSticker(emoji, user?.name || 'You');
+    if (socket?.connected && gameId) {
+      socket.emit('game:sticker', { gameId, emoji });
+    }
   }
 
   function playAgain() {
     if (gameMode === 'ai') return startAi();
     if (gameMode === 'local') return startLocal();
+    if (gameMode === 'demo') return startDemoMove();
     socket?.disconnect();
     setSocket(null);
     setGame(null);
@@ -396,7 +475,7 @@ export default function App() {
   if (!user) {
     return (
       <AuthScreen
-        skin={skin}
+        skin={settings.skin}
         busy={busy}
         setBusy={setBusy}
         notice={notice}
@@ -415,33 +494,40 @@ export default function App() {
 
   if (screen === 'game' && game) {
     return (
-      <GameScreen
-        game={game}
-        gameMode={gameMode}
-        player={player}
-        players={players}
-        user={user}
-        skin={skin}
-        busy={busy}
-        canUndo={undoStack.length > 0}
-        animatedPit={animatedPit}
-        musicTrack={musicTrack}
-        soundEnabled={soundEnabled}
-        notice={notice}
-        onAudioChange={changeAudioSettings}
-        onMove={makeMove}
-        onUndo={handleUndo}
-        onExit={() => {
-          animationRun.current++;
-          setAnimatedPit(null);
-          stopMusic();
-          socket?.disconnect();
-          setSocket(null);
-          setUndoStack([]);
-          setScreen('home');
-        }}
-        onAgain={playAgain}
-      />
+      <>
+        <GameScreen
+          game={game}
+          gameMode={gameMode}
+          player={player}
+          players={players}
+          user={user}
+          settings={settings}
+          busy={busy}
+          canUndo={undoStack.length > 0}
+          animatedPit={animatedPit}
+          demoCaption={demoCaption}
+          stickerFeed={stickerFeed}
+          notice={notice}
+          onUpdateSettings={updateSettings}
+          onMove={makeMove}
+          onUndo={handleUndo}
+          onStartDemo={startDemoMove}
+          onOpenTutorial={openTutorial}
+          onSendSticker={sendSticker}
+          onExit={() => {
+            animationRun.current++;
+            setAnimatedPit(null);
+            setDemoCaption('');
+            stopMusic();
+            socket?.disconnect();
+            setSocket(null);
+            setUndoStack([]);
+            setScreen('home');
+          }}
+          onAgain={playAgain}
+        />
+        <TutorialModal open={tutorialOpen} onClose={() => setTutorialOpen(false)} onWatchDemo={startDemoMove} />
+      </>
     );
   }
 
@@ -461,7 +547,7 @@ export default function App() {
   }
 
   return (
-    <main className={`page theme-${skin}`}>
+    <main className={`page theme-${settings.skin}${settings.colorBlindSafe ? ' cb-safe' : ''}`}>
       <header className="topbar">
         <a className="brand" href="#" onClick={event => { event.preventDefault(); setScreen('home'); setTab('game'); }}>
           AFRICAN <span>🪨</span> STONE PIT
@@ -491,11 +577,12 @@ export default function App() {
           roomEntry={roomEntry}
           setRoomEntry={setRoomEntry}
           busy={busy}
-          skin={skin}
-          chooseSkin={chooseSkin}
-          musicTrack={musicTrack}
-          soundEnabled={soundEnabled}
-          onAudioChange={changeAudioSettings}
+          settings={settings}
+          onUpdateSettings={updateSettings}
+          showFirstLaunchOffer={showFirstLaunchOffer}
+          onDismissFirstLaunchOffer={dismissFirstLaunchOffer}
+          onOpenTutorial={openTutorial}
+          onStartDemo={startDemoMove}
           onStartLocal={startLocal}
           onStartAi={startAi}
           onCreateOnlineRoom={createOnlineRoom}
@@ -528,6 +615,7 @@ export default function App() {
         />
       )}
       {notice && <Toast message={notice} />}
+      <TutorialModal open={tutorialOpen} onClose={() => setTutorialOpen(false)} onWatchDemo={startDemoMove} />
     </main>
   );
 }

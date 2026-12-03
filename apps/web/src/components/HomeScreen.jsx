@@ -1,5 +1,4 @@
-import { TABLE_SKINS } from '../constants.js';
-import { AudioControls } from './AudioControls.jsx';
+import { SettingsPanel } from './SettingsPanel.jsx';
 
 function Stat({ label, value }) {
   return (
@@ -20,11 +19,12 @@ export function HomeScreen({
   roomEntry,
   setRoomEntry,
   busy,
-  skin,
-  chooseSkin,
-  musicTrack,
-  soundEnabled,
-  onAudioChange,
+  settings,
+  onUpdateSettings,
+  showFirstLaunchOffer,
+  onDismissFirstLaunchOffer,
+  onOpenTutorial,
+  onStartDemo,
   onStartLocal,
   onStartAi,
   onCreateOnlineRoom,
@@ -34,7 +34,7 @@ export function HomeScreen({
     return (
       <section className="panel choice-panel">
         <button className="back" onClick={() => setScreen('home')}>← Back</button>
-        <p className="eyebrow">SINGLE PLAYER</p>
+        <p className="eyebrow">PRACTICE VS AI (LOCAL)</p>
         <h2>Choose difficulty</h2>
         <div className="difficulty">
           {['easy', 'medium', 'hard'].map(level => (
@@ -77,39 +77,57 @@ export function HomeScreen({
 
   return (
     <section className="home-content">
+      {showFirstLaunchOffer && (
+        <section className="panel onboarding-banner" aria-label="First launch tutorial offer">
+          <div>
+            <p className="eyebrow">NEW TO AFRICAN STONE PIT?</p>
+            <h2>Learn Chain Capture in 60 seconds</h2>
+            <p className="muted">Try our 4-step interactive tutorial or watch a live Demo Move with captions.</p>
+          </div>
+          <div className="onboarding-actions">
+            <button type="button" className="primary" onClick={onOpenTutorial}>🎓 Start Tutorial</button>
+            <button type="button" className="secondary" onClick={onStartDemo}>🎬 Demo Move</button>
+            <button type="button" className="text-button" onClick={onDismissFirstLaunchOffer}>Skip</button>
+          </div>
+        </section>
+      )}
+
       <div className="welcome">
         <div>
           <p className="eyebrow">READY WHEN YOU ARE</p>
           <h1>Welcome, {user.name}</h1>
           <p className="muted">Choose a game mode and make your move.</p>
         </div>
-        <div className="welcome-avatar">{user.avatar}</div>
+        <div className="welcome-avatar" aria-hidden="true">{user.avatar}</div>
+      </div>
+
+      <div className="learn-strip">
+        <button type="button" className="secondary" onClick={onOpenTutorial}>🎓 Interactive Tutorial</button>
+        <button type="button" className="secondary" onClick={onStartDemo}>🎬 Watch Demo Move</button>
       </div>
 
       <h2 className="section-title">Choose your game</h2>
       <div className="mode-grid">
         <button className="mode-card" onClick={onStartLocal}>
-          <span>👥</span>
+          <span aria-hidden="true">👥</span>
           <strong>Pass & Play</strong>
           <small>Two players, one device</small>
         </button>
-        <div className="mode-card-wrap">
-          <button className="mode-card" onClick={() => setScreen('difficulty')}>
-            <span>🤖</span>
-            <strong>Play vs AI</strong>
-            <small>Practice against the computer (local-only)</small>
-          </button>
-        </div>
+        <button className="mode-card" onClick={() => setScreen('difficulty')}>
+          <span aria-hidden="true">🤖</span>
+          <strong>Play vs AI</strong>
+          <small>Practice against the computer (local-only)</small>
+        </button>
         <button className="mode-card" onClick={() => setScreen('online')}>
-          <span>🌐</span>
+          <span aria-hidden="true">🌐</span>
           <strong>Online</strong>
           <small>Challenge a friend with a room code</small>
         </button>
       </div>
 
       <section className="panel stats-panel">
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 14 }}>
-          <h2 style={{ margin: 0 }}>Online ranked stats</h2>
+        <div className="stats-header">
+          <h2>Online ranked stats</h2>
           <span className="practice-badge" title="Practice games vs AI are saved locally and do not affect the online leaderboard">
             🤖 Practice vs AI: {practiceStats?.wins || 0}W / {practiceStats?.games || 0}G (local)
           </span>
@@ -122,25 +140,7 @@ export function HomeScreen({
         </div>
       </section>
 
-      <section className="skin-picker">
-        <h2>🎨 Game Table Skin</h2>
-        <div>
-          {TABLE_SKINS.map(option => (
-            <button
-              key={option.id}
-              aria-label={option.label}
-              title={option.label}
-              className={`skin-${option.id}${skin === option.id ? ' selected' : ''}`}
-              onClick={() => chooseSkin(option.id)}
-            />
-          ))}
-        </div>
-      </section>
-
-      <section className="audio-settings">
-        <h2>🎵 Sound & music</h2>
-        <AudioControls track={musicTrack} enabled={soundEnabled} onChange={onAudioChange} />
-      </section>
+      <SettingsPanel settings={settings} onUpdateSettings={onUpdateSettings} />
     </section>
   );
 }

@@ -14,3 +14,5 @@ export const COIN_PACKS = [
   { id: 'sc-bg', coins: 1200, price: 100 },
   { id: 'sc-xl', coins: 3000, price: 200 }
 ];
+
+export const PRESET_STICKERS = ['🔥', '👏', '😎', '🤝', '🎉', '⚡', '😅', '🏆'];

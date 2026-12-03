@@ -6,7 +6,7 @@
     "dev": "vite --host 0.0.0.0",
     "build": "vite build",
     "preview": "vite preview --host 0.0.0.0",
-    "test": "node --test src/utils/*.test.js"
+    "test": "node --test src/**/*.test.js"
   },
   "dependencies": {
     "@stonepit/game": "1.0.0",

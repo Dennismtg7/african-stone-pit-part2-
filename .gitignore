@@ -20,6 +20,7 @@ playwright-report/
 test-results/
 .playwright/
 .ms-playwright/
+qa-screenshots/
 .externalNativeBuild/
 .cxx/
 *.aab
