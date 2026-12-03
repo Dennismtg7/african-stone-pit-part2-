@@ -1,6 +1,21 @@
 import { COIN_PACKS } from '../constants.js';
 
-export function ShopTab({ paymentPhone, setPaymentPhone, paymentStatus, onBuyCoins }) {
+export function ShopTab({ user, paymentPhone, setPaymentPhone, paymentStatus, onBuyCoins }) {
+  if (user?.isGuest) {
+    return (
+      <section className="home-content">
+        <p className="eyebrow">COSMETICS & COINS</p>
+        <h1>Coin shop</h1>
+        <section className="panel guest-prompt">
+          <h2>Account required for purchases</h2>
+          <p className="muted">
+            Guest sessions unlock table skins and cosmetics through wins and XP. Sign in with a Firebase account to purchase coin packs via M-Pesa.
+          </p>
+        </section>
+      </section>
+    );
+  }
+
   return (
     <section className="home-content">
       <p className="eyebrow">SUPPORT THE GAME</p>

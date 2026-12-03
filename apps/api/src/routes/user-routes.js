@@ -1,7 +1,29 @@
-import { ALLOWED_AVATARS } from '../constants.js';
+import { ALLOWED_AVATARS, sanitizeNickname } from '../constants.js';
 
-export function installUserRoutes(app, { store, authService }) {
-  app.post('/api/guest', async (req, res, next) => {
+function createRateLimiter({ windowMs = 60_000, max = 20 } = {}) {
+  const hits = new Map();
+  return (req, res, next) => {
+    const key = req.ip || req.socket?.remoteAddress || 'unknown';
+    const now = Date.now();
+    const recent = (hits.get(key) || []).filter(ts => now - ts < windowMs);
+    if (recent.length >= max) {
+      return res.status(429).json({ error: 'Too many guest sessions created. Wait a moment and try again.' });
+    }
+    recent.push(now);
+    hits.set(key, recent);
+    if (hits.size > 1000) {
+      for (const [ip, timestamps] of hits.entries()) {
+        if (timestamps.every(ts => now - ts >= windowMs)) hits.delete(ip);
+      }
+    }
+    next();
+  };
+}
+
+export function installUserRoutes(app, { store, authService, guestRateLimit }) {
+  const limitGuest = createRateLimiter(guestRateLimit);
+
+  app.post('/api/guest', limitGuest, async (req, res, next) => {
     try {
       const { name, avatar } = req.body || {};
       if (avatar !== undefined && !ALLOWED_AVATARS.has(String(avatar))) {
@@ -27,7 +49,7 @@ export function installUserRoutes(app, { store, authService }) {
 
   app.post('/api/me/sync', authService.requireAuth, async (req, res, next) => {
     try {
-      const name = String(req.body?.name || req.userName || '').trim();
+      const name = sanitizeNickname(req.body?.name || req.userName);
       const avatar = String(req.body?.avatar || '🦁');
       if (name.length < 1 || name.length > 18) {
         return res.status(400).json({ error: 'Name must be 1–18 characters' });
@@ -49,7 +71,7 @@ export function installUserRoutes(app, { store, authService }) {
 
   app.patch('/api/me', authService.requireAuth, async (req, res, next) => {
     try {
-      const name = String(req.body?.name || '').trim();
+      const name = sanitizeNickname(req.body?.name);
       const avatar = String(req.body?.avatar || '');
       if (name.length < 1 || name.length > 18) {
         return res.status(400).json({ error: 'Name must be 1–18 characters' });

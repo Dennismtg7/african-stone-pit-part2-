@@ -488,6 +488,7 @@ export default function App() {
       {tab === 'ranks' && <LeaderboardTab players={leaderboard} />}
       {tab === 'shop' && (
         <ShopTab
+          user={user}
           paymentPhone={paymentPhone}
           setPaymentPhone={setPaymentPhone}
           paymentStatus={paymentStatus}

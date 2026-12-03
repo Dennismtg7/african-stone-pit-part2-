@@ -1,10 +1,21 @@
 import { STARTING_COINS } from '../constants.js';
 
+const DEFAULT_MAX_ROOMS = 500;
+const DEFAULT_WAITING_TTL_MS = 15 * 60 * 1000;
+const DEFAULT_ACTIVE_TTL_MS = 2 * 60 * 60 * 1000;
+const DEFAULT_FINISHED_TTL_MS = 30 * 60 * 1000;
+
 /**
  * Creates an in-memory store for users, games, and room codes so the full app
- * runs with zero external configuration.
+ * runs with zero external configuration. Resets when the server restarts.
  */
-export function createMemoryStore() {
+export function createMemoryStore({
+  maxRooms = DEFAULT_MAX_ROOMS,
+  waitingTtlMs = DEFAULT_WAITING_TTL_MS,
+  activeTtlMs = DEFAULT_ACTIVE_TTL_MS,
+  finishedTtlMs = DEFAULT_FINISHED_TTL_MS,
+  now = () => Date.now()
+} = {}) {
   const users = new Map();
   const games = new Map();
   const gameLocks = new Map();
@@ -22,9 +33,29 @@ export function createMemoryStore() {
       captures: data.captures || 0,
       streak: data.streak || 0,
       xp: data.xp || 0,
-      createdAt: data.createdAt || new Date()
+      createdAt: data.createdAt || new Date(now())
     };
   }
+
+  function sweepExpiredGames() {
+    const currentMs = now();
+    for (const [id, game] of games.entries()) {
+      const updatedMs = game.updatedAt instanceof Date
+        ? game.updatedAt.getTime()
+        : new Date(game.updatedAt || game.createdAt || currentMs).getTime();
+      const age = currentMs - updatedMs;
+      if (
+        (game.status === 'waiting' && age >= waitingTtlMs) ||
+        (game.status === 'active' && age >= activeTtlMs) ||
+        (game.status === 'finished' && age >= finishedTtlMs)
+      ) {
+        games.delete(id);
+      }
+    }
+  }
+
+  const sweepTimer = setInterval(sweepExpiredGames, 60_000);
+  sweepTimer.unref?.();
 
   async function withLock(gameId, task) {
     const previous = gameLocks.get(gameId) || Promise.resolve();
@@ -46,6 +77,8 @@ export function createMemoryStore() {
 
   return {
     mode: 'memory',
+
+    sweepExpiredGames,
 
     async healthCheck() {
       return { status: 'ok', database: 'memory' };
@@ -96,17 +129,24 @@ export function createMemoryStore() {
     },
 
     async createGame(id, gameData) {
+      sweepExpiredGames();
+      const openRooms = Array.from(games.values()).filter(g => g.status !== 'finished').length;
+      if (openRooms >= maxRooms) {
+        throw Object.assign(new Error('Server room capacity reached; try again shortly'), { status: 503 });
+      }
       const record = structuredClone({ id, ...gameData });
       games.set(id, record);
       return structuredClone(record);
     },
 
     async getGame(id) {
+      sweepExpiredGames();
       const game = games.get(id);
       return game ? structuredClone(game) : null;
     },
 
     async findWaitingGameByCode(roomCode) {
+      sweepExpiredGames();
       const normalized = String(roomCode || '').trim().toUpperCase();
       for (const game of games.values()) {
         if (game.roomCode === normalized && game.status !== 'finished') {
@@ -118,8 +158,9 @@ export function createMemoryStore() {
 
     async runGameTransaction(gameId, handler) {
       return withLock(gameId, async () => {
+        sweepExpiredGames();
         const current = games.get(gameId) || null;
-        const result = await handler(current ? structuredClone(current) : null, {
+        return handler(current ? structuredClone(current) : null, {
           updateGame(nextData) {
             games.set(gameId, structuredClone({ id: gameId, ...nextData }));
           },
@@ -137,7 +178,6 @@ export function createMemoryStore() {
             }
           }
         });
-        return result;
       });
     },
 

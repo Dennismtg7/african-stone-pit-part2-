@@ -9,3 +9,10 @@ export const COIN_PACKS = new Map([
   ['sc-bg', { amount: 1200, price: 100 }],
   ['sc-xl', { amount: 3000, price: 200 }]
 ]);
+
+export function sanitizeNickname(raw) {
+  return String(raw || '')
+    .replace(/[\u0000-\u001F\u007F<>]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}

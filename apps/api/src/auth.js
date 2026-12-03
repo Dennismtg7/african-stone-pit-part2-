@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from 'node:crypto';
-import { ALLOWED_AVATARS } from './constants.js';
+import { ALLOWED_AVATARS, sanitizeNickname } from './constants.js';
 import { firebaseConfigured, getFirebaseAuth } from './db.js';
 
 /**
@@ -10,7 +10,7 @@ export function createAuthService({ store, firebaseEnabled = firebaseConfigured 
   const guestSessions = new Map();
 
   async function createGuestSession({ name, avatar = '🦁' } = {}) {
-    const cleanName = String(name || '').trim() || `Player ${Math.floor(100 + Math.random() * 900)}`;
+    const cleanName = sanitizeNickname(name) || `Player ${Math.floor(100 + Math.random() * 900)}`;
     if (cleanName.length < 1 || cleanName.length > 18) {
       throw Object.assign(new Error('Name must be 1–18 characters'), { status: 400 });
     }

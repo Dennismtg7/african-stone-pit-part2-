@@ -16,6 +16,10 @@ captures/
 node_modules/
 dist/
 coverage/
+playwright-report/
+test-results/
+.playwright/
+.ms-playwright/
 .externalNativeBuild/
 .cxx/
 *.aab

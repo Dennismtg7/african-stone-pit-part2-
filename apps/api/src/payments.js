@@ -1,11 +1,52 @@
-import { randomUUID } from 'node:crypto';
+import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { COIN_PACKS, STARTING_COINS } from './constants.js';
 import { firebaseConfigured, getDb } from './db.js';
 
 const phonePattern = /^2547\d{8}$/;
 
+function verifyWebhookSignature(rawBody, signatureHeader, challengeHeader, secret) {
+  if (!secret) return false;
+  if (challengeHeader) {
+    const a = Buffer.from(String(challengeHeader));
+    const b = Buffer.from(String(secret));
+    return a.length === b.length && timingSafeEqual(a, b);
+  }
+  if (!signatureHeader || !rawBody) return false;
+  const expected = createHmac('sha256', secret).update(rawBody).digest('hex');
+  const provided = String(signatureHeader).replace(/^sha256=/i, '').trim();
+  const a = Buffer.from(provided);
+  const b = Buffer.from(expected);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+function requireRegisteredAccount(req, res, next) {
+  if (req.isGuest) {
+    return res.status(403).json({ error: 'Sign in with a full account to access the coin shop' });
+  }
+  next();
+}
+
 export function installPaymentRoutes(app, { authService }) {
-  app.use('/api/payments', authService.requireAuth);
+  // Webhook callback must verify provider signature/challenge before processing
+  app.post('/api/payments/webhook', async (req, res) => {
+    const secret = process.env.INTASEND_WEBHOOK_SECRET || process.env.INTASEND_SECRET_KEY;
+    if (!secret) {
+      return res.status(503).json({ error: 'Payment webhook verification is not configured' });
+    }
+    const rawBody = req.rawBody || Buffer.from(JSON.stringify(req.body || {}));
+    const valid = verifyWebhookSignature(
+      rawBody,
+      req.get('x-intasend-signature'),
+      req.get('challenge'),
+      secret
+    );
+    if (!valid) {
+      return res.status(401).json({ error: 'Invalid payment provider signature' });
+    }
+    res.json({ received: true });
+  });
+
+  app.use('/api/payments', authService.requireAuth, requireRegisteredAccount);
 
   app.post('/api/payments', async (req, res, next) => {
     let paymentRef;

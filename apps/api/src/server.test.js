@@ -1,12 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHmac } from 'node:crypto';
 import { io as createClient } from 'socket.io-client';
 import { createApp } from './app.js';
 import { createMemoryStore } from './store/memory-store.js';
 
-async function startTestServer() {
-  const store = createMemoryStore();
-  const { server, io } = createApp({ store, firebaseEnabled: false });
+async function startTestServer({ storeOptions, appOptions } = {}) {
+  const store = createMemoryStore(storeOptions);
+  const { server, io } = createApp({ store, firebaseEnabled: false, ...appOptions });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const { port } = server.address();
   const baseUrl = `http://127.0.0.1:${port}`;
@@ -181,6 +182,107 @@ test('socket multiplayer room create, join, turn validation, and stale moveSeq r
   } finally {
     s1?.close();
     s2?.close();
+    await srv.close();
+  }
+});
+
+test('sanitizes nicknames, rate limits POST /api/guest, and gates shop for guests', async () => {
+  const srv = await startTestServer({ appOptions: { guestRateLimit: { windowMs: 60_000, max: 2 } } });
+  try {
+    const res1 = await fetch(`${srv.baseUrl}/api/guest`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: '  <Amani>\n  Pro  ', avatar: '🦁' })
+    });
+    assert.equal(res1.status, 201);
+    const { token, user } = await res1.json();
+    assert.equal(user.name, 'Amani Pro');
+
+    // Guest cannot call payment endpoints
+    const payRes = await fetch(`${srv.baseUrl}/api/payments`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`
+      },
+      body: JSON.stringify({ itemId: 'sc-sm', phone: '254712345678' })
+    });
+    assert.equal(payRes.status, 403);
+
+    const res2 = await fetch(`${srv.baseUrl}/api/guest`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Second' })
+    });
+    assert.equal(res2.status, 201);
+
+    const limited = await fetch(`${srv.baseUrl}/api/guest`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Third' })
+    });
+    assert.equal(limited.status, 429);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('enforces room cap and expires abandoned waiting rooms', async () => {
+  let fakeNow = 1_000_000;
+  const store = createMemoryStore({
+    maxRooms: 1,
+    waitingTtlMs: 5_000,
+    now: () => fakeNow
+  });
+  await store.createGame('g1', {
+    mode: 'online',
+    status: 'waiting',
+    roomCode: 'AAA111',
+    createdAt: new Date(fakeNow),
+    updatedAt: new Date(fakeNow)
+  });
+
+  await assert.rejects(
+    () => store.createGame('g2', { mode: 'online', status: 'waiting', roomCode: 'BBB222', updatedAt: new Date(fakeNow) }),
+    { status: 503 }
+  );
+
+  // Advance clock past waitingTtlMs: abandoned room expires and frees capacity
+  fakeNow += 6_000;
+  const created = await store.createGame('g2', {
+    mode: 'online',
+    status: 'waiting',
+    roomCode: 'BBB222',
+    updatedAt: new Date(fakeNow)
+  });
+  assert.equal(created.id, 'g2');
+  assert.equal(await store.getGame('g1'), null);
+});
+
+test('payment webhook verifies provider signature before accepting callback', async () => {
+  const prevSecret = process.env.INTASEND_WEBHOOK_SECRET;
+  process.env.INTASEND_WEBHOOK_SECRET = 'test-webhook-secret';
+  const srv = await startTestServer();
+  try {
+    const payload = JSON.stringify({ invoice_id: 'inv_123', state: 'completed' });
+    const bad = await fetch(`${srv.baseUrl}/api/payments/webhook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-intasend-signature': 'bad' },
+      body: payload
+    });
+    assert.equal(bad.status, 401);
+
+    const sig = createHmac('sha256', 'test-webhook-secret').update(payload).digest('hex');
+    const good = await fetch(`${srv.baseUrl}/api/payments/webhook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-intasend-signature': sig },
+      body: payload
+    });
+    assert.equal(good.status, 200);
+    assert.deepEqual(await good.json(), { received: true });
+  } finally {
+    if (prevSecret === undefined) delete process.env.INTASEND_WEBHOOK_SECRET;
+    else process.env.INTASEND_WEBHOOK_SECRET = prevSecret;
     await srv.close();
   }
 });

@@ -19,7 +19,8 @@ function isAllowedDevOrigin(origin, configuredOrigin) {
 export function createApp({
   store = createStore(),
   firebaseEnabled = firebaseConfigured,
-  webOrigin = process.env.WEB_ORIGIN || 'http://localhost:5173'
+  webOrigin = process.env.WEB_ORIGIN || 'http://localhost:5173',
+  guestRateLimit
 } = {}) {
   const app = express();
   const server = http.createServer(app);
@@ -37,7 +38,10 @@ export function createApp({
   const authService = createAuthService({ store, firebaseEnabled });
 
   app.use(cors(corsOptions));
-  app.use(express.json({ limit: '32kb' }));
+  app.use(express.json({
+    limit: '32kb',
+    verify: (req, _res, buf) => { req.rawBody = buf; }
+  }));
 
   app.get('/api/health', async (_req, res) => {
     try {
@@ -49,7 +53,7 @@ export function createApp({
     }
   });
 
-  installUserRoutes(app, { store, authService });
+  installUserRoutes(app, { store, authService, guestRateLimit });
   installGameRoutes(app, { store, authService });
   installPaymentRoutes(app, { authService });
 
