@@ -2,6 +2,8 @@ export const ALLOWED_AVATARS = new Set([
   '🦁', '🐘', '🦅', '🐆', '🦓', '🌍', '⚡', '🔥', '🐊', '🦈', '🦊', '🐉'
 ]);
 
+export const ALLOWED_STICKERS = new Set(['🔥', '👏', '😎', '🤝', '🎉', '⚡', '😅', '🏆']);
+
 export const STARTING_COINS = 120;
 
 export const COIN_PACKS = new Map([

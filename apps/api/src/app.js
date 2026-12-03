@@ -22,7 +22,9 @@ export function createApp({
   firebaseEnabled = firebaseConfigured,
   webOrigin = process.env.WEB_ORIGIN || 'http://localhost:5173',
   isProduction = process.env.NODE_ENV === 'production',
-  guestRateLimit
+  guestRateLimit,
+  reconnectGraceMs,
+  rematchTtlMs
 } = {}) {
   const app = express();
   if (isProduction) {
@@ -67,7 +69,7 @@ export function createApp({
   });
 
   io.use(authService.socketAuth);
-  installGameSockets(io, { store });
+  const cleanupSockets = installGameSockets(io, { store, reconnectGraceMs, rematchTtlMs });
 
-  return { app, server, io, store };
+  return { app, server, io, store, cleanupSockets };
 }

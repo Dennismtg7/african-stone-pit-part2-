@@ -20,10 +20,26 @@ import { loadSettings, saveSettings } from './services/settings.js';
 import { connectSocket } from './services/socket.js';
 
 const TUTORIAL_SEEN_KEY = 'stonepit_tutorial_seen';
+const ACTIVE_ROOM_KEY = 'stonepit_active_room';
+
+function saveActiveRoom(data) {
+  try {
+    if (data) sessionStorage.setItem(ACTIVE_ROOM_KEY, JSON.stringify(data));
+    else sessionStorage.removeItem(ACTIVE_ROOM_KEY);
+  } catch {}
+}
+
+function loadActiveRoom() {
+  try {
+    const raw = sessionStorage.getItem(ACTIVE_ROOM_KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
 
 function buildDemoBoard() {
   const demo = createGame();
-  // Curated board so Pit 13 (index 12) sows 3 -> chains on Pit 16 (index 15, has 1) -> lands empty inner Pit 10 (index 9) -> captures column!
   const counts = [2, 4, 2, 2, 2, 3, 2, 2, 1, 0, 2, 1, 3, 2, 2, 1];
   demo.pits.forEach((pit, index) => { pit.count = counts[index]; });
   return demo;
@@ -34,10 +50,15 @@ export default function App() {
   const [authReady, setAuthReady] = useState(false);
   const pendingProfile = useRef(null);
   const animationRun = useRef(0);
+  const gameRef = useRef(null);
+  const moveSeqRef = useRef(0);
+  const gameIdRef = useRef(null);
+  const muteStickersRef = useRef(false);
 
   const [screen, setScreen] = useState('home');
   const [tab, setTab] = useState('game');
   const [game, setGame] = useState(null);
+  const [matchOutcome, setMatchOutcome] = useState({ winner: null, forfeitBy: null, endReason: null });
   const [undoStack, setUndoStack] = useState([]);
   const [gameId, setGameId] = useState(null);
   const [moveSeq, setMoveSeq] = useState(0);
@@ -51,6 +72,8 @@ export default function App() {
   const [animatedPit, setAnimatedPit] = useState(null);
   const [demoCaption, setDemoCaption] = useState('');
   const [stickerFeed, setStickerFeed] = useState([]);
+  const [opponentDeadlineMs, setOpponentDeadlineMs] = useState(null);
+  const [rematchState, setRematchState] = useState(null);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
   const [leaderboard, setLeaderboard] = useState([]);
@@ -65,6 +88,11 @@ export default function App() {
   const [paymentPhone, setPaymentPhone] = useState('');
   const [paymentId, setPaymentId] = useState('');
   const [paymentStatus, setPaymentStatus] = useState('');
+
+  useEffect(() => { gameRef.current = game; }, [game]);
+  useEffect(() => { moveSeqRef.current = moveSeq; }, [moveSeq]);
+  useEffect(() => { gameIdRef.current = gameId; }, [gameId]);
+  useEffect(() => { muteStickersRef.current = settings.muteStickers; }, [settings.muteStickers]);
 
   const showError = error => setNotice(error?.message || 'Something went wrong');
 
@@ -117,6 +145,7 @@ export default function App() {
         if (active) setUser(restored);
       } catch {
         setGuestToken(null);
+        saveActiveRoom(null);
       } finally {
         if (active) setAuthReady(true);
       }
@@ -149,6 +178,16 @@ export default function App() {
     });
     return () => { active = false; unsubscribe(); };
   }, []);
+
+  // Automatically rejoin an active online seat across page refreshes
+  useEffect(() => {
+    if (!authReady || !user) return;
+    const saved = loadActiveRoom();
+    if (!saved?.gameId || socket) return;
+    rejoinSavedRoom(saved.gameId).catch(() => {
+      saveActiveRoom(null);
+    });
+  }, [authReady, user]);
 
   useEffect(() => {
     if (!notice) return undefined;
@@ -204,9 +243,11 @@ export default function App() {
     dismissFirstLaunchOffer();
     startAudio(settings.musicTrack, settings.soundEnabled).catch(() => {});
     animationRun.current++;
+    setNotice('');
     const demoState = buildDemoBoard();
     setGameMode('demo');
     setGame(demoState);
+    setMatchOutcome({ winner: null, forfeitBy: null, endReason: null });
     setUndoStack([]);
     setGameId(null);
     setPlayers(null);
@@ -234,6 +275,7 @@ export default function App() {
     setDemoCaption('');
     setGameMode('local');
     setGame(createGame());
+    setMatchOutcome({ winner: null, forfeitBy: null, endReason: null });
     setUndoStack([]);
     setGameId(null);
     setPlayers(null);
@@ -249,6 +291,7 @@ export default function App() {
     setDemoCaption('');
     setGameMode('ai');
     setGame(createGame());
+    setMatchOutcome({ winner: null, forfeitBy: null, endReason: null });
     setUndoStack([]);
     setGameId(null);
     setPlayers(null);
@@ -256,19 +299,76 @@ export default function App() {
     setScreen('game');
   }
 
+  function pushSticker(emoji, sender) {
+    const id = `${Date.now()}-${Math.random()}`;
+    setStickerFeed(prev => [...prev.slice(-2), { id, emoji, sender }]);
+    setTimeout(() => {
+      setStickerFeed(prev => prev.filter(item => item.id !== id));
+    }, 2800);
+  }
+
   async function openSocketConnection() {
     startAudio(settings.musicTrack, settings.soundEnabled).catch(() => {});
     socket?.disconnect();
     const connection = await connectSocket();
     connection.on('connect_error', error => showError(error));
-    connection.on('game:state', ({ game: nextGame, move }) => {
+
+    // Automatically rejoin seat on Socket.IO reconnect
+    connection.io.on('reconnect', () => {
+      if (gameIdRef.current) {
+        connection.emit('room:rejoin', { gameId: gameIdRef.current }, res => {
+          if (res?.ok) {
+            setGame(res.game.state);
+            setMoveSeq(res.game.moveSeq || 0);
+            setPlayers(res.game.players || null);
+            setMatchOutcome({ winner: res.game.winner, forfeitBy: res.game.forfeitBy, endReason: res.game.endReason });
+            setOpponentDeadlineMs(res.presence?.deadlineMs || null);
+            setRematchState(res.rematch || null);
+          }
+        });
+      }
+    });
+
+    connection.on('room:presence', ({ disconnectedPlayer, deadlineMs }) => {
+      setOpponentDeadlineMs(disconnectedPlayer ? deadlineMs : null);
+    });
+
+    connection.on('game:sticker', ({ emoji, sender }) => {
+      if (!muteStickersRef.current) {
+        pushSticker(emoji, sender);
+      }
+    });
+
+    connection.on('game:rematch_state', data => {
+      setRematchState(data);
+    });
+
+    connection.on('game:rematch_cancelled', ({ reason }) => {
+      setRematchState(null);
+      setNotice(reason === 'left' ? 'Opponent left — rematch cancelled.' : 'Rematch request expired.');
+    });
+
+    connection.on('game:state', ({ game: nextGame, move, rematchStarted }) => {
       setGameId(nextGame.id);
       setMoveSeq(nextGame.moveSeq || 0);
       setPlayers(nextGame.players || null);
+      setMatchOutcome({
+        winner: nextGame.winner ?? null,
+        forfeitBy: nextGame.forfeitBy ?? null,
+        endReason: nextGame.endReason ?? null
+      });
+      if (rematchStarted) {
+        setRematchState(null);
+        setOpponentDeadlineMs(null);
+        setNotice(`Rematch started! Player ${nextGame.starter} moves first.`);
+      }
       if (nextGame.status !== 'waiting') setScreen('game');
-      if (move) {
+
+      const prevBoard = gameRef.current;
+      const canAnimate = move && prevBoard && prevBoard.status === 'active' && moveSeqRef.current + 1 === move.moveSeq;
+      if (canAnimate) {
         setBusy(true);
-        animateMove(move.state, move.pit, move.player)
+        animateMove(prevBoard, move.pit, move.player)
           .then(() => setGame(nextGame.state))
           .catch(showError)
           .finally(() => {
@@ -279,10 +379,44 @@ export default function App() {
           });
       } else {
         setGame(nextGame.state);
+        if (nextGame.status === 'finished') {
+          api('/api/me').then(({ user: refreshed }) => setUser(refreshed)).catch(() => {});
+        }
       }
     });
+
     setSocket(connection);
     return connection;
+  }
+
+  async function rejoinSavedRoom(savedGameId) {
+    const connection = await openSocketConnection();
+    await new Promise((resolve, reject) => {
+      connection.emit('room:rejoin', { gameId: savedGameId }, response => {
+        if (!response?.ok) {
+          connection.disconnect();
+          setSocket(null);
+          reject(new Error(response?.error || 'Could not rejoin'));
+          return;
+        }
+        setGameId(response.game.id);
+        setMoveSeq(response.game.moveSeq || 0);
+        setPlayer(response.player);
+        setPlayers(response.game.players || null);
+        setGameMode('online');
+        setGame(response.game.state);
+        setMatchOutcome({
+          winner: response.game.winner ?? null,
+          forfeitBy: response.game.forfeitBy ?? null,
+          endReason: response.game.endReason ?? null
+        });
+        setRoomCode(response.game.roomCode || '');
+        setOpponentDeadlineMs(response.presence?.deadlineMs || null);
+        setRematchState(response.rematch || null);
+        setScreen(response.game.status === 'waiting' ? 'lobby' : 'game');
+        resolve();
+      });
+    });
   }
 
   async function createOnlineRoom() {
@@ -301,8 +435,12 @@ export default function App() {
             setPlayers(response.game.players || null);
             setGameMode('online');
             setGame(response.game.state);
+            setMatchOutcome({ winner: null, forfeitBy: null, endReason: null });
+            setOpponentDeadlineMs(null);
+            setRematchState(null);
             setUndoStack([]);
             setRoomCode(response.game.roomCode);
+            saveActiveRoom({ gameId: response.game.id, roomCode: response.game.roomCode, player: response.player });
             setScreen('lobby');
           }
           resolve();
@@ -331,8 +469,12 @@ export default function App() {
             setPlayers(response.game.players || null);
             setGameMode('online');
             setGame(response.game.state);
+            setMatchOutcome({ winner: null, forfeitBy: null, endReason: null });
+            setOpponentDeadlineMs(null);
+            setRematchState(null);
             setUndoStack([]);
             setRoomCode(response.game.roomCode);
+            saveActiveRoom({ gameId: response.game.id, roomCode: response.game.roomCode, player: response.player });
             setScreen('game');
           }
           resolve();
@@ -400,31 +542,50 @@ export default function App() {
     triggerHaptic('tap', settings.hapticsEnabled);
   }
 
-  function pushSticker(emoji, sender) {
-    const id = `${Date.now()}-${Math.random()}`;
-    setStickerFeed(prev => [...prev.slice(-2), { id, emoji, sender }]);
-    setTimeout(() => {
-      setStickerFeed(prev => prev.filter(item => item.id !== id));
-    }, 2800);
-  }
-
   function sendSticker(emoji) {
     triggerHaptic('tap', settings.hapticsEnabled);
     pushSticker(emoji, user?.name || 'You');
     if (socket?.connected && gameId) {
-      socket.emit('game:sticker', { gameId, emoji });
+      socket.emit('game:sticker', { gameId, emoji }, response => {
+        if (response?.error) showError(new Error(response.error));
+      });
     }
+  }
+
+  function requestRematch() {
+    if (!socket?.connected || !gameId) return;
+    socket.emit('game:rematch', { gameId }, response => {
+      if (response?.error) showError(new Error(response.error));
+    });
+  }
+
+  function leaveCurrentGame() {
+    animationRun.current++;
+    setAnimatedPit(null);
+    setDemoCaption('');
+    stopMusic();
+    if (gameMode === 'online' && socket?.connected && gameId) {
+      socket.emit('room:leave', { gameId }, () => {
+        socket.disconnect();
+      });
+    } else {
+      socket?.disconnect();
+    }
+    saveActiveRoom(null);
+    setSocket(null);
+    setGame(null);
+    setGameId(null);
+    setOpponentDeadlineMs(null);
+    setRematchState(null);
+    setUndoStack([]);
+    setScreen('home');
   }
 
   function playAgain() {
     if (gameMode === 'ai') return startAi();
     if (gameMode === 'local') return startLocal();
     if (gameMode === 'demo') return startDemoMove();
-    socket?.disconnect();
-    setSocket(null);
-    setGame(null);
-    setUndoStack([]);
-    setScreen('home');
+    leaveCurrentGame();
   }
 
   async function loadLeaderboard() {
@@ -452,13 +613,10 @@ export default function App() {
   }
 
   function logout() {
-    socket?.disconnect();
-    setSocket(null);
+    leaveCurrentGame();
     setGuestToken(null);
     if (auth) signOut(auth).catch(showError);
     setUser(null);
-    setGame(null);
-    setUndoStack([]);
     setScreen('home');
     setTab('game');
   }
@@ -507,6 +665,9 @@ export default function App() {
           animatedPit={animatedPit}
           demoCaption={demoCaption}
           stickerFeed={stickerFeed}
+          opponentDeadlineMs={opponentDeadlineMs}
+          rematchState={rematchState}
+          matchOutcome={matchOutcome}
           notice={notice}
           onUpdateSettings={updateSettings}
           onMove={makeMove}
@@ -514,16 +675,8 @@ export default function App() {
           onStartDemo={startDemoMove}
           onOpenTutorial={openTutorial}
           onSendSticker={sendSticker}
-          onExit={() => {
-            animationRun.current++;
-            setAnimatedPit(null);
-            setDemoCaption('');
-            stopMusic();
-            socket?.disconnect();
-            setSocket(null);
-            setUndoStack([]);
-            setScreen('home');
-          }}
+          onRematch={requestRematch}
+          onExit={leaveCurrentGame}
           onAgain={playAgain}
         />
         <TutorialModal open={tutorialOpen} onClose={() => setTutorialOpen(false)} onWatchDemo={startDemoMove} />
@@ -537,11 +690,7 @@ export default function App() {
         roomCode={roomCode}
         notice={notice}
         onCopy={() => navigator.clipboard?.writeText(roomCode).then(() => setNotice('Room code copied'))}
-        onBack={() => {
-          socket?.disconnect();
-          setSocket(null);
-          setScreen('home');
-        }}
+        onBack={leaveCurrentGame}
       />
     );
   }

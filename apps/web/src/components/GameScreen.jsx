@@ -98,6 +98,9 @@ export function GameScreen({
   animatedPit,
   demoCaption,
   stickerFeed,
+  opponentDeadlineMs,
+  rematchState,
+  matchOutcome,
   notice,
   onUpdateSettings,
   onMove,
@@ -105,6 +108,7 @@ export function GameScreen({
   onStartDemo,
   onOpenTutorial,
   onSendSticker,
+  onRematch,
   onExit,
   onAgain
 }) {
@@ -112,6 +116,8 @@ export function GameScreen({
   const [selectedPit, setSelectedPit] = useState(null);
   const [hintInfo, setHintInfo] = useState(null);
   const [showSettings, setShowSettings] = useState(false);
+  const [confirmLeave, setConfirmLeave] = useState(false);
+  const [secondsLeft, setSecondsLeft] = useState(null);
 
   const currentPlayer = game.currentPlayer;
   const owned = PLAYER_PITS[currentPlayer];
@@ -126,6 +132,20 @@ export function GameScreen({
     setSelectedPit(null);
     setHintInfo(null);
   }, [game.currentPlayer, game.status, gameMode, busy]);
+
+  useEffect(() => {
+    if (!opponentDeadlineMs) {
+      setSecondsLeft(null);
+      return undefined;
+    }
+    const update = () => {
+      const remaining = Math.max(0, Math.ceil((opponentDeadlineMs - Date.now()) / 1000));
+      setSecondsLeft(remaining);
+    };
+    update();
+    const timer = setInterval(update, 500);
+    return () => clearInterval(timer);
+  }, [opponentDeadlineMs]);
 
   const activePreviewPit = selectedPit ?? hoveredPit ?? hintInfo?.pit ?? null;
   const preview = useMemo(() => {
@@ -162,9 +182,13 @@ export function GameScreen({
   const topAvatar = playerAvatars[layout.topPlayer];
   const bottomAvatar = playerAvatars[layout.bottomPlayer];
 
-  const winnerPlayer = game.scores[1] === game.scores[2]
-    ? null
-    : game.scores[1] > game.scores[2] ? 1 : 2;
+  const winnerPlayer = matchOutcome?.winner === 1 || matchOutcome?.winner === 2
+    ? matchOutcome.winner
+    : matchOutcome?.winner === 0
+      ? null
+      : game.scores[1] === game.scores[2]
+        ? null
+        : game.scores[1] > game.scores[2] ? 1 : 2;
   const winnerName = winnerPlayer ? playerNames[winnerPlayer] : null;
   const youPerspectiveWon = winnerPlayer !== null && winnerPlayer === perspective;
 
@@ -205,6 +229,14 @@ export function GameScreen({
     }
   }
 
+  function handleLeaveClick() {
+    if (gameMode === 'online' && game.status === 'active') {
+      setConfirmLeave(true);
+      return;
+    }
+    onExit();
+  }
+
   const rootClasses = [
     'game-page',
     `theme-${settings.skin}`,
@@ -219,6 +251,15 @@ export function GameScreen({
     else resultHeadline = `😔 ${winnerName} Wins`;
   }
 
+  const forfeitNote = matchOutcome?.endReason === 'resign'
+    ? `${playerNames[matchOutcome.forfeitBy]} left the match (forfeit).`
+    : matchOutcome?.endReason === 'disconnect_timeout'
+      ? `${playerNames[matchOutcome.forfeitBy]} did not reconnect in time (forfeit).`
+      : null;
+
+  const hasVotedRematch = Boolean(rematchState?.votes?.includes(player));
+  const opponentVotedRematch = Boolean(rematchState?.votes?.includes(player === 1 ? 2 : 1));
+
   return (
     <main className={rootClasses}>
       <header className="game-title">
@@ -231,6 +272,22 @@ export function GameScreen({
               : 'CHAIN CAPTURE GAME · BY MTG7'}
         </p>
       </header>
+
+      {secondsLeft !== null && game.status === 'active' && (
+        <div className="presence-banner" role="alert">
+          ⚠️ Opponent disconnected — forfeit win in <strong>{secondsLeft}s</strong>
+        </div>
+      )}
+
+      {confirmLeave && (
+        <div className="panel confirm-leave-bar" role="alertdialog" aria-label="Confirm leaving match">
+          <span>Leaving an active online match counts as a forfeit. Leave now?</span>
+          <div className="confirm-leave-actions">
+            <button type="button" className="secondary" onClick={() => setConfirmLeave(false)}>Cancel</button>
+            <button type="button" className="primary" onClick={() => { setConfirmLeave(false); onExit(); }}>Confirm Leave</button>
+          </div>
+        </div>
+      )}
 
       <div className="turn-bar">
         <div className={`turn-player ${currentPlayer === layout.bottomPlayer ? 'turn-active' : ''}`}>
@@ -284,7 +341,7 @@ export function GameScreen({
       </div>
 
       <div className="game-actions">
-        <button type="button" className="secondary" onClick={onExit}>◀ MENU</button>
+        <button type="button" className="secondary" onClick={handleLeaveClick}>◀ MENU</button>
         {gameMode !== 'online' && gameMode !== 'demo' && (
           <>
             <button type="button" className="secondary" disabled={!canUndo || busy} onClick={onUndo}>↶ UNDO</button>
@@ -295,7 +352,7 @@ export function GameScreen({
           ⚙️ {showSettings ? 'HIDE' : 'SETTINGS'}
         </button>
         {gameMode !== 'demo' && (
-          <button type="button" className="primary" onClick={gameMode === 'online' ? onExit : onAgain}>
+          <button type="button" className="primary" onClick={gameMode === 'online' ? handleLeaveClick : onAgain}>
             {gameMode === 'online' ? '◀ LEAVE' : '↻ RESTART'}
           </button>
         )}
@@ -376,6 +433,7 @@ export function GameScreen({
       {game.status === 'finished' && (
         <div className="game-over panel" role="region" aria-label="Match result">
           <h2>{resultHeadline}</h2>
+          {forfeitNote && <p className="muted">{forfeitNote}</p>}
           <p className="result-scores">
             <strong>{playerNames[1]}: {game.scores[1]} pts</strong> (captured {game.captured[1]}) ·{' '}
             <strong>{playerNames[2]}: {game.scores[2]} pts</strong> (captured {game.captured[2]})
@@ -384,14 +442,27 @@ export function GameScreen({
             {gameMode === 'ai'
               ? 'Practice match — saved to local Practice vs AI stats only.'
               : gameMode === 'online'
-                ? 'Online ranked match completed.'
+                ? (opponentVotedRematch && !hasVotedRematch
+                  ? 'Opponent wants a rematch! Click Rematch to swap sides and play.'
+                  : hasVotedRematch
+                    ? 'Waiting for opponent to accept rematch…'
+                    : 'Online ranked match completed.')
                 : 'Local Pass & Play match completed.'}
           </p>
           <div className="modal-actions">
             <button type="button" className="secondary" onClick={onExit}>◀ Back to Menu</button>
-            <button type="button" className="primary" onClick={onAgain}>
-              {gameMode === 'online' ? 'New Online Match' : '↻ Play Again'}
-            </button>
+            {gameMode === 'online' ? (
+              <button
+                type="button"
+                className="primary"
+                disabled={hasVotedRematch || Boolean(forfeitNote)}
+                onClick={onRematch}
+              >
+                {hasVotedRematch ? '⏳ Rematch Requested' : opponentVotedRematch ? '✓ Accept Rematch' : '↻ Rematch'}
+              </button>
+            ) : (
+              <button type="button" className="primary" onClick={onAgain}>↻ Play Again</button>
+            )}
           </div>
         </div>
       )}

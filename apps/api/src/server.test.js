@@ -1,21 +1,35 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
+import { createGame } from '@stonepit/game';
 import { io as createClient } from 'socket.io-client';
 import { createApp } from './app.js';
 import { createMemoryStore } from './store/memory-store.js';
 
 async function startTestServer({ storeOptions, appOptions } = {}) {
   const store = createMemoryStore(storeOptions);
-  const { server, io } = createApp({ store, firebaseEnabled: false, ...appOptions });
+  const { server, io, cleanupSockets } = createApp({ store, firebaseEnabled: false, ...appOptions });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const { port } = server.address();
   const baseUrl = `http://127.0.0.1:${port}`;
   const close = async () => {
+    cleanupSockets();
     io.close();
     await new Promise(resolve => server.close(resolve));
   };
   return { baseUrl, close, store };
+}
+
+async function createGuestClient(baseUrl, name, avatar = '🦁') {
+  const res = await fetch(`${baseUrl}/api/guest`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name, avatar })
+  });
+  const { token, user } = await res.json();
+  const socket = createClient(baseUrl, { auth: { token }, transports: ['websocket'], reconnection: false });
+  await new Promise(resolve => socket.on('connect', resolve));
+  return { token, user, socket };
 }
 
 test('health endpoint returns ok in default in-memory mode', async () => {
@@ -174,14 +188,231 @@ test('socket multiplayer room create, join, turn validation, and stale moveSeq r
     assert.equal(moveAck.game.state.currentPlayer, 2);
     assert.equal(moveAck.game.moveSeq, 1);
 
-    // Stale moveSeq is rejected
+    // Stale moveSeq is rejected and slim payload omits previous full state
+    assert.equal(moveAck.move.state, undefined);
+    assert.equal(moveAck.move.moveSeq, 1);
+
     const stale = await new Promise(resolve =>
       s2.emit('game:move', { gameId: created.game.id, pit: 7, moveSeq: 0 }, resolve)
     );
     assert.match(stale.error, /out of date/i);
+
+    const missingSeq = await new Promise(resolve =>
+      s2.emit('game:move', { gameId: created.game.id, pit: 7 }, resolve)
+    );
+    assert.match(missingSeq.error, /sequence/i);
   } finally {
     s1?.close();
     s2?.close();
+    await srv.close();
+  }
+});
+
+test('socket multiplayer disconnect and reconnect in time preserves seat and clears countdown', async () => {
+  const srv = await startTestServer({ appOptions: { reconnectGraceMs: 2_000 } });
+  let c1;
+  let c1Reconnected;
+  let c2;
+  try {
+    c1 = await createGuestClient(srv.baseUrl, 'HostOne', '🦁');
+    c2 = await createGuestClient(srv.baseUrl, 'JoinTwo', '🐆');
+
+    const created = await new Promise(resolve => c1.socket.emit('room:create', resolve));
+    const joined = await new Promise(resolve => c2.socket.emit('room:join', { code: created.game.roomCode }, resolve));
+    assert.equal(joined.player, 2);
+
+    const disconnectPresence = new Promise(resolve => c2.socket.once('room:presence', resolve));
+    c1.socket.close();
+    const presence = await disconnectPresence;
+    assert.equal(presence.disconnectedPlayer, 1);
+    assert.ok(presence.deadlineMs > Date.now());
+
+    // Reconnect with same guest token before grace timeout expires
+    c1Reconnected = createClient(srv.baseUrl, { auth: { token: c1.token }, transports: ['websocket'], reconnection: false });
+    await new Promise(resolve => c1Reconnected.on('connect', resolve));
+
+    const clearedPresence = new Promise(resolve => c2.socket.once('room:presence', resolve));
+    const rejoin = await new Promise(resolve =>
+      c1Reconnected.emit('room:rejoin', { gameId: created.game.id }, resolve)
+    );
+    assert.equal(rejoin.ok, true);
+    assert.equal(rejoin.player, 1);
+    assert.equal(rejoin.game.status, 'active');
+
+    const afterPresence = await clearedPresence;
+    assert.equal(afterPresence.disconnectedPlayer, null);
+
+    // Rejoined Player 1 can make a move normally
+    const moveAck = await new Promise(resolve =>
+      c1Reconnected.emit('game:move', { gameId: created.game.id, pit: 12, moveSeq: 0 }, resolve)
+    );
+    assert.equal(moveAck.ok, true);
+    assert.equal(moveAck.game.state.currentPlayer, 2);
+  } finally {
+    c1?.socket.close();
+    c1Reconnected?.close();
+    c2?.socket.close();
+    await srv.close();
+  }
+});
+
+test('socket disconnect grace timeout awards forfeit win to remaining player', async () => {
+  const srv = await startTestServer({ appOptions: { reconnectGraceMs: 120 } });
+  let c1;
+  let c2;
+  try {
+    c1 = await createGuestClient(srv.baseUrl, 'Leaver', '🦁');
+    c2 = await createGuestClient(srv.baseUrl, 'Winner', '🦅');
+
+    const created = await new Promise(resolve => c1.socket.emit('room:create', resolve));
+    await new Promise(resolve => c2.socket.emit('room:join', { code: created.game.roomCode }, resolve));
+
+    const forfeitState = new Promise(resolve => {
+      c2.socket.on('game:state', payload => {
+        if (payload.game.status === 'finished') resolve(payload.game);
+      });
+    });
+
+    c1.socket.close();
+    const finalGame = await forfeitState;
+    assert.equal(finalGame.status, 'finished');
+    assert.equal(finalGame.winner, 2);
+    assert.equal(finalGame.forfeitBy, 1);
+    assert.equal(finalGame.endReason, 'disconnect_timeout');
+  } finally {
+    c1?.socket.close();
+    c2?.socket.close();
+    await srv.close();
+  }
+});
+
+test('explicit room:leave cancels waiting room or resigns active match immediately', async () => {
+  const srv = await startTestServer();
+  let c1;
+  let c2;
+  try {
+    c1 = await createGuestClient(srv.baseUrl, 'HostWait');
+    c2 = await createGuestClient(srv.baseUrl, 'Joiner');
+
+    // Waiting-room cancel
+    const waiting = await new Promise(resolve => c1.socket.emit('room:create', resolve));
+    const leftWaiting = await new Promise(resolve => c1.socket.emit('room:leave', { gameId: waiting.game.id }, resolve));
+    assert.equal(leftWaiting.cancelled, true);
+
+    const joinGone = await new Promise(resolve => c2.socket.emit('room:join', { code: waiting.game.roomCode }, resolve));
+    assert.match(joinGone.error, /unavailable/i);
+
+    // Active match resign
+    const active = await new Promise(resolve => c1.socket.emit('room:create', resolve));
+    await new Promise(resolve => c2.socket.emit('room:join', { code: active.game.roomCode }, resolve));
+
+    const resignState = new Promise(resolve => {
+      c1.socket.on('game:state', payload => {
+        if (payload.game.status === 'finished') resolve(payload.game);
+      });
+    });
+    const leaveAck = await new Promise(resolve => c2.socket.emit('room:leave', { gameId: active.game.id }, resolve));
+    assert.equal(leaveAck.ok, true);
+
+    const resigned = await resignState;
+    assert.equal(resigned.winner, 1);
+    assert.equal(resigned.forfeitBy, 2);
+    assert.equal(resigned.endReason, 'resign');
+  } finally {
+    c1?.socket.close();
+    c2?.socket.close();
+    await srv.close();
+  }
+});
+
+test('rematch swaps starter when both accept, expires after TTL, and cancels on leave', async () => {
+  const srv = await startTestServer({ appOptions: { rematchTtlMs: 180 } });
+  let c1;
+  let c2;
+  try {
+    c1 = await createGuestClient(srv.baseUrl, 'RematchOne');
+    c2 = await createGuestClient(srv.baseUrl, 'RematchTwo');
+
+    const created = await new Promise(resolve => c1.socket.emit('room:create', resolve));
+    await new Promise(resolve => c2.socket.emit('room:join', { code: created.game.roomCode }, resolve));
+
+    // Finish the game cleanly in store for rematch testing
+    await srv.store.runGameTransaction(created.game.id, async (current, tx) => {
+      const doneState = createGame();
+      doneState.status = 'finished';
+      doneState.scores = { 1: 30, 2: 18 };
+      doneState.pits.forEach(p => { p.count = 0; });
+      tx.updateGame({ ...current, status: 'finished', winner: 1, endReason: 'completed', state: doneState });
+    });
+
+    // 1) Rematch expires if second player doesn't accept in time
+    const expiredPromise = new Promise(resolve => c1.socket.once('game:rematch_cancelled', resolve));
+    await new Promise(resolve => c1.socket.emit('game:rematch', { gameId: created.game.id }, resolve));
+    const expired = await expiredPromise;
+    assert.equal(expired.reason, 'expired');
+
+    // 2) Both accept -> rematch starts with Player 2 moving first
+    const rematchStartedPromise = new Promise(resolve => {
+      c2.socket.on('game:state', payload => {
+        if (payload.rematchStarted) resolve(payload);
+      });
+    });
+    await new Promise(resolve => c1.socket.emit('game:rematch', { gameId: created.game.id }, resolve));
+    const secondVote = await new Promise(resolve => c2.socket.emit('game:rematch', { gameId: created.game.id }, resolve));
+    assert.equal(secondVote.rematchStarted, true);
+    const restarted = await rematchStartedPromise;
+    assert.equal(restarted.game.status, 'active');
+    assert.equal(restarted.game.starter, 2);
+    assert.equal(restarted.game.state.currentPlayer, 2);
+
+    // Finish again and test rematch cancel on leave
+    await srv.store.runGameTransaction(created.game.id, async (current, tx) => {
+      const doneState = createGame();
+      doneState.status = 'finished';
+      doneState.scores = { 1: 24, 2: 24 };
+      doneState.pits.forEach(p => { p.count = 0; });
+      tx.updateGame({ ...current, status: 'finished', winner: 0, endReason: 'completed', state: doneState });
+    });
+    const cancelledByLeave = new Promise(resolve => c1.socket.once('game:rematch_cancelled', resolve));
+    await new Promise(resolve => c1.socket.emit('game:rematch', { gameId: created.game.id }, resolve));
+    await new Promise(resolve => c2.socket.emit('room:leave', { gameId: created.game.id }, resolve));
+    const cancelled = await cancelledByLeave;
+    assert.equal(cancelled.reason, 'left');
+  } finally {
+    c1?.socket.close();
+    c2?.socket.close();
+    await srv.close();
+  }
+});
+
+test('stickers enforce whitelist, rate limit, and deliver to opponent', async () => {
+  const srv = await startTestServer();
+  let c1;
+  let c2;
+  try {
+    c1 = await createGuestClient(srv.baseUrl, 'StickerSender');
+    c2 = await createGuestClient(srv.baseUrl, 'StickerReceiver');
+
+    const created = await new Promise(resolve => c1.socket.emit('room:create', resolve));
+    await new Promise(resolve => c2.socket.emit('room:join', { code: created.game.roomCode }, resolve));
+
+    const bad = await new Promise(resolve => c1.socket.emit('game:sticker', { gameId: created.game.id, emoji: '<script>' }, resolve));
+    assert.match(bad.error, /Unsupported sticker/i);
+
+    const received = new Promise(resolve => c2.socket.once('game:sticker', resolve));
+    for (let i = 0; i < 5; i++) {
+      const ok = await new Promise(resolve => c1.socket.emit('game:sticker', { gameId: created.game.id, emoji: '🔥' }, resolve));
+      assert.equal(ok.ok, true);
+    }
+    const stickerMsg = await received;
+    assert.equal(stickerMsg.emoji, '🔥');
+    assert.equal(stickerMsg.sender, 'StickerSender');
+
+    const throttled = await new Promise(resolve => c1.socket.emit('game:sticker', { gameId: created.game.id, emoji: '👏' }, resolve));
+    assert.match(throttled.error, /too fast/i);
+  } finally {
+    c1?.socket.close();
+    c2?.socket.close();
     await srv.close();
   }
 });

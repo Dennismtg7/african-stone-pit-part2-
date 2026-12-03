@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { createGame, playMove } from '@stonepit/game';
+import { ALLOWED_STICKERS } from '../constants.js';
 import { buildAwards, publicGame } from '../routes/game-routes.js';
 
 function generateRoomCode() {
@@ -11,9 +12,91 @@ function generateRoomCode() {
   return code;
 }
 
-export function installGameSockets(io, { store }) {
+export function installGameSockets(io, {
+  store,
+  reconnectGraceMs = Number(process.env.RECONNECT_GRACE_MS || 45_000),
+  rematchTtlMs = Number(process.env.REMATCH_TTL_MS || 30_000)
+} = {}) {
+  // Per-game ephemeral coordination (disconnect timers, rematch votes, socket tracking)
+  const disconnectTimers = new Map(); // `${gameId}:${player}` -> { timer, deadlineMs }
+  const rematchState = new Map();     // gameId -> { votes: Set<number>, timer, expiresAt }
+  const activeSockets = new Map();    // userId -> Set<socket>
+  const stickerHits = new Map();      // userId -> number[]
+
+  function clearDisconnectTimer(gameId, player) {
+    const key = `${gameId}:${player}`;
+    const entry = disconnectTimers.get(key);
+    if (entry) {
+      clearTimeout(entry.timer);
+      disconnectTimers.delete(key);
+    }
+  }
+
+  function clearAllTimersForGame(gameId) {
+    clearDisconnectTimer(gameId, 1);
+    clearDisconnectTimer(gameId, 2);
+    const rematch = rematchState.get(gameId);
+    if (rematch) {
+      clearTimeout(rematch.timer);
+      rematchState.delete(gameId);
+    }
+  }
+
+  function getPresencePayload(gameId) {
+    const d1 = disconnectTimers.get(`${gameId}:1`);
+    const d2 = disconnectTimers.get(`${gameId}:2`);
+    if (d1) return { disconnectedPlayer: 1, deadlineMs: d1.deadlineMs };
+    if (d2) return { disconnectedPlayer: 2, deadlineMs: d2.deadlineMs };
+    return { disconnectedPlayer: null, deadlineMs: null };
+  }
+
+  function hasActiveSocketInRoom(userId, gameId) {
+    const set = activeSockets.get(userId);
+    if (!set) return false;
+    for (const s of set) {
+      if (s.connected && s.rooms.has(gameId)) return true;
+    }
+    return false;
+  }
+
+  async function forfeitGame(gameId, forfeitingPlayer, reason) {
+    clearAllTimersForGame(gameId);
+    const winner = forfeitingPlayer === 1 ? 2 : 1;
+    const finished = await store.runGameTransaction(gameId, async (current, tx) => {
+      if (!current || current.mode !== 'online' || current.status !== 'active') return null;
+      const nextState = { ...current.state, status: 'finished' };
+      const next = {
+        ...current,
+        state: nextState,
+        status: 'finished',
+        winner,
+        forfeitBy: forfeitingPlayer,
+        endReason: reason,
+        updatedAt: new Date()
+      };
+      tx.awardPlayers(buildAwards(current, nextState, winner));
+      tx.updateGame(next);
+      return next;
+    });
+    if (finished) {
+      io.to(gameId).emit('room:presence', { disconnectedPlayer: null, deadlineMs: null });
+      io.to(gameId).emit('game:state', { game: publicGame(finished) });
+    }
+    return finished;
+  }
+
+  function cancelRematch(gameId, reason) {
+    const entry = rematchState.get(gameId);
+    if (!entry) return;
+    clearTimeout(entry.timer);
+    rematchState.delete(gameId);
+    io.to(gameId).emit('game:rematch_cancelled', { reason });
+  }
+
   io.on('connection', socket => {
     const userId = socket.data.userId;
+    if (!activeSockets.has(userId)) activeSockets.set(userId, new Set());
+    activeSockets.get(userId).add(socket);
 
     async function getPlayerInfo() {
       const user = await store.getUser(userId);
@@ -42,15 +125,20 @@ export function installGameSockets(io, { store }) {
           players: { 1: player1, 2: null },
           roomCode,
           moveSeq: 0,
+          starter: 1,
+          winner: null,
+          forfeitBy: null,
+          endReason: null,
           state: createGame(),
           createdAt: new Date(),
           updatedAt: new Date()
         });
         socket.join(game.id);
+        socket.data.gameId = game.id;
         ack({ game: publicGame(game), player: 1 });
       } catch (error) {
         console.error('Could not create multiplayer room:', error);
-        ack({ error: 'Could not create a game room' });
+        ack({ error: error.message || 'Could not create a game room' });
       }
     });
 
@@ -74,6 +162,7 @@ export function installGameSockets(io, { store }) {
           return next;
         });
         socket.join(game.id);
+        socket.data.gameId = game.id;
         const payload = { game: publicGame(game) };
         ack({ ...payload, player: 2 });
         io.to(game.id).emit('game:state', payload);
@@ -82,35 +171,104 @@ export function installGameSockets(io, { store }) {
       }
     });
 
+    socket.on('room:rejoin', async ({ gameId } = {}, ack = () => {}) => {
+      try {
+        const cleanId = String(gameId || '');
+        if (!cleanId) return ack({ error: 'Invalid room' });
+        const game = await store.getGame(cleanId);
+        if (!game || game.mode !== 'online') {
+          return ack({ error: 'Match no longer exists' });
+        }
+        const seat = game.player1Id === userId ? 1 : game.player2Id === userId ? 2 : null;
+        if (!seat) {
+          return ack({ error: 'You are not a player in this match' });
+        }
+        socket.join(game.id);
+        socket.data.gameId = game.id;
+        clearDisconnectTimer(game.id, seat);
+        io.to(game.id).emit('room:presence', getPresencePayload(game.id));
+        const rematch = rematchState.get(game.id);
+        ack({
+          ok: true,
+          game: publicGame(game),
+          player: seat,
+          presence: getPresencePayload(game.id),
+          rematch: rematch ? { votes: [...rematch.votes], expiresAt: rematch.expiresAt } : null
+        });
+      } catch (error) {
+        ack({ error: error.message || 'Could not rejoin match' });
+      }
+    });
+
+    socket.on('room:leave', async ({ gameId } = {}, ack = () => {}) => {
+      try {
+        const cleanId = String(gameId || socket.data.gameId || '');
+        if (!cleanId) return ack({ ok: true });
+        const game = await store.getGame(cleanId);
+        socket.leave(cleanId);
+        if (socket.data.gameId === cleanId) socket.data.gameId = null;
+        if (!game) return ack({ ok: true });
+
+        const seat = game.player1Id === userId ? 1 : game.player2Id === userId ? 2 : null;
+        if (!seat) return ack({ ok: true });
+
+        if (game.status === 'waiting' && seat === 1) {
+          clearAllTimersForGame(cleanId);
+          await store.deleteGame(cleanId);
+          return ack({ ok: true, cancelled: true });
+        }
+        if (game.status === 'active') {
+          const updated = await forfeitGame(cleanId, seat, 'resign');
+          return ack({ ok: true, game: updated ? publicGame(updated) : null });
+        }
+        if (game.status === 'finished') {
+          cancelRematch(cleanId, 'left');
+        }
+        ack({ ok: true });
+      } catch (error) {
+        ack({ error: error.message || 'Could not leave room' });
+      }
+    });
+
     socket.on('game:move', async ({ gameId, pit, moveSeq } = {}, ack = () => {}) => {
       try {
         if (!Number.isInteger(pit)) return ack({ error: 'Select a valid pit' });
+        if (!Number.isInteger(moveSeq)) return ack({ error: 'Move sequence is required' });
+
         const outcome = await store.runGameTransaction(String(gameId || ''), async (current, tx) => {
           if (!current || current.mode !== 'online' || current.status !== 'active') {
             throw new Error('Game is unavailable');
           }
-          if (Number.isInteger(moveSeq) && moveSeq !== (current.moveSeq || 0)) {
+          if (moveSeq !== (current.moveSeq || 0)) {
             throw new Error('Move is out of date');
           }
           const expectedPlayerId = current.state.currentPlayer === 1 ? current.player1Id : current.player2Id;
           if (expectedPlayerId !== userId) throw new Error('It is not your turn');
           const player = current.state.currentPlayer;
-          const previousState = current.state;
-          const state = playMove(previousState, pit, player);
-          const status = state.status === 'finished' ? 'finished' : 'active';
+          const nextGameState = playMove(current.state, pit, player);
+          const status = nextGameState.status === 'finished' ? 'finished' : 'active';
+          const nextMoveSeq = (current.moveSeq || 0) + 1;
+          const winner = status === 'finished'
+            ? (nextGameState.scores[1] === nextGameState.scores[2]
+              ? 0
+              : nextGameState.scores[1] > nextGameState.scores[2] ? 1 : 2)
+            : null;
           const next = {
             ...current,
-            state,
+            state: nextGameState,
             status,
-            moveSeq: (current.moveSeq || 0) + 1,
+            winner,
+            endReason: status === 'finished' ? 'completed' : null,
+            moveSeq: nextMoveSeq,
             updatedAt: new Date()
           };
           if (status === 'finished') {
-            tx.awardPlayers(buildAwards(current, state));
+            tx.awardPlayers(buildAwards(current, nextGameState));
           }
           tx.updateGame(next);
-          return { game: next, move: { pit, player, state: previousState } };
+          return { game: next, move: { pit, player, moveSeq: nextMoveSeq } };
         });
+
         const payload = {
           game: publicGame(outcome.game),
           move: outcome.move
@@ -121,5 +279,144 @@ export function installGameSockets(io, { store }) {
         ack({ error: error.message || 'Move failed' });
       }
     });
+
+    socket.on('game:sticker', async ({ gameId, emoji } = {}, ack = () => {}) => {
+      try {
+        const cleanEmoji = String(emoji || '');
+        if (!ALLOWED_STICKERS.has(cleanEmoji)) {
+          return ack({ error: 'Unsupported sticker' });
+        }
+        const now = Date.now();
+        const recent = (stickerHits.get(userId) || []).filter(ts => now - ts < 10_000);
+        if (recent.length >= 5) {
+          return ack({ error: 'Sending stickers too fast' });
+        }
+        recent.push(now);
+        stickerHits.set(userId, recent);
+
+        const game = await store.getGame(String(gameId || ''));
+        if (!game || game.mode !== 'online') return ack({ error: 'Game not found' });
+        const seat = game.player1Id === userId ? 1 : game.player2Id === userId ? 2 : null;
+        if (!seat) return ack({ error: 'Not a participant' });
+
+        const sender = game.players?.[seat]?.name || socket.data.userName || 'Opponent';
+        socket.to(game.id).emit('game:sticker', { emoji: cleanEmoji, player: seat, sender });
+        ack({ ok: true });
+      } catch (error) {
+        ack({ error: error.message || 'Sticker failed' });
+      }
+    });
+
+    socket.on('game:rematch', async ({ gameId } = {}, ack = () => {}) => {
+      try {
+        const cleanId = String(gameId || '');
+        const game = await store.getGame(cleanId);
+        if (!game || game.mode !== 'online' || game.status !== 'finished') {
+          return ack({ error: 'Rematch is only available after a match ends' });
+        }
+        const seat = game.player1Id === userId ? 1 : game.player2Id === userId ? 2 : null;
+        if (!seat) return ack({ error: 'Not a participant' });
+        const otherSeat = seat === 1 ? 2 : 1;
+        const otherId = otherSeat === 1 ? game.player1Id : game.player2Id;
+        if (!hasActiveSocketInRoom(otherId, cleanId)) {
+          return ack({ error: 'Opponent has left the room' });
+        }
+
+        let entry = rematchState.get(cleanId);
+        if (!entry) {
+          const expiresAt = Date.now() + rematchTtlMs;
+          const timer = setTimeout(() => cancelRematch(cleanId, 'expired'), rematchTtlMs);
+          timer.unref?.();
+          entry = { votes: new Set(), timer, expiresAt };
+          rematchState.set(cleanId, entry);
+        }
+        entry.votes.add(seat);
+
+        if (entry.votes.size < 2) {
+          const payload = { votes: [...entry.votes], expiresAt: entry.expiresAt };
+          io.to(cleanId).emit('game:rematch_state', payload);
+          return ack({ ok: true, ...payload });
+        }
+
+        clearTimeout(entry.timer);
+        rematchState.delete(cleanId);
+
+        const nextGame = await store.runGameTransaction(cleanId, async (current, tx) => {
+          if (!current || current.status !== 'finished') throw new Error('Match cannot restart');
+          const nextStarter = (current.starter || 1) === 1 ? 2 : 1;
+          const freshState = createGame();
+          freshState.currentPlayer = nextStarter;
+          const next = {
+            ...current,
+            status: 'active',
+            starter: nextStarter,
+            winner: null,
+            forfeitBy: null,
+            endReason: null,
+            moveSeq: 0,
+            state: freshState,
+            updatedAt: new Date()
+          };
+          tx.updateGame(next);
+          return next;
+        });
+
+        const payload = { game: publicGame(nextGame), rematchStarted: true };
+        io.to(cleanId).emit('game:state', payload);
+        ack({ ok: true, ...payload });
+      } catch (error) {
+        ack({ error: error.message || 'Rematch failed' });
+      }
+    });
+
+    socket.on('disconnect', async () => {
+      const set = activeSockets.get(userId);
+      if (set) {
+        set.delete(socket);
+        if (set.size === 0) activeSockets.delete(userId);
+      }
+
+      const gameId = socket.data.gameId;
+      if (!gameId) return;
+      if (hasActiveSocketInRoom(userId, gameId)) return;
+
+      try {
+        const game = await store.getGame(gameId);
+        if (!game || game.mode !== 'online') return;
+        const seat = game.player1Id === userId ? 1 : game.player2Id === userId ? 2 : null;
+        if (!seat) return;
+
+        if (game.status === 'waiting' && seat === 1) {
+          clearAllTimersForGame(gameId);
+          await store.deleteGame(gameId);
+          return;
+        }
+
+        if (game.status === 'finished') {
+          cancelRematch(gameId, 'left');
+          return;
+        }
+
+        if (game.status === 'active') {
+          clearDisconnectTimer(gameId, seat);
+          const deadlineMs = Date.now() + reconnectGraceMs;
+          const timer = setTimeout(() => {
+            forfeitGame(gameId, seat, 'disconnect_timeout').catch(() => {});
+          }, reconnectGraceMs);
+          timer.unref?.();
+          disconnectTimers.set(`${gameId}:${seat}`, { timer, deadlineMs });
+          io.to(gameId).emit('room:presence', getPresencePayload(gameId));
+        }
+      } catch {
+        // Ignore cleanup errors on shutdown
+      }
+    });
   });
+
+  return function cleanupSockets() {
+    for (const entry of disconnectTimers.values()) clearTimeout(entry.timer);
+    disconnectTimers.clear();
+    for (const entry of rematchState.values()) clearTimeout(entry.timer);
+    rematchState.clear();
+  };
 }

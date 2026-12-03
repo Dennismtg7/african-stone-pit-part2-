@@ -845,6 +845,33 @@ a:focus-visible {
   font-weight: 700;
 }
 
+.presence-banner,
+.confirm-leave-bar {
+  max-width: 650px;
+  margin: 0 auto 10px;
+  padding: 10px 14px;
+  border-radius: 12px;
+  background: #3d1c08;
+  border: 1px solid #ffb74d;
+  color: #fff3d6;
+  text-align: center;
+  font-size: 0.85rem;
+}
+
+.confirm-leave-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  text-align: left;
+}
+
+.confirm-leave-actions {
+  display: flex;
+  gap: 8px;
+}
+
 .turn-bar {
   max-width: 660px;
   margin: 6px auto 10px;

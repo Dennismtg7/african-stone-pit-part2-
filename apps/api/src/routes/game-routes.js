@@ -1,17 +1,20 @@
 import { randomUUID } from 'node:crypto';
 import { chooseAiMove, createGame, playMove } from '@stonepit/game';
 
-export function buildAwards(game, state) {
-  const isDraw = state.scores[1] === state.scores[2];
+export function buildAwards(game, state, winnerOverride = null) {
+  const isDraw = !winnerOverride && state.scores[1] === state.scores[2];
   const participants = game.mode === 'ai'
     ? [[1, game.player1Id]]
     : [[1, game.player1Id], [2, game.player2Id]].filter(([, id]) => Boolean(id));
 
   return participants.map(([player, userId]) => {
     const opponent = player === 1 ? 2 : 1;
+    const won = winnerOverride
+      ? winnerOverride === player
+      : (!isDraw && state.scores[player] > state.scores[opponent]);
     return {
       userId,
-      won: !isDraw && state.scores[player] > state.scores[opponent],
+      won,
       draw: isDraw,
       captured: state.captured[player] || 0
     };
@@ -26,8 +29,10 @@ export function publicGame(data) {
     roomCode: data.roomCode || null,
     players: data.players || null,
     moveSeq: data.moveSeq || 0,
+    starter: data.starter || 1,
     winner: data.winner ?? null,
     forfeitBy: data.forfeitBy ?? null,
+    endReason: data.endReason ?? null,
     state: data.state
   };
 }
@@ -47,6 +52,7 @@ export function installGameRoutes(app, { store, authService }) {
         player2Id: null,
         roomCode: null,
         moveSeq: 0,
+        starter: 1,
         state: createGame(),
         createdAt: new Date(),
         updatedAt: new Date()
