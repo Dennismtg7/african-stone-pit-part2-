@@ -1,23 +1,26 @@
 import { randomUUID } from 'node:crypto';
-import { db } from './db.js';
+import { COIN_PACKS, STARTING_COINS } from './constants.js';
+import { firebaseConfigured, getDb } from './db.js';
 
-const products = new Map([
-  ['sc-sm', { amount: 500, price: 50 }],
-  ['sc-bg', { amount: 1200, price: 100 }],
-  ['sc-xl', { amount: 3000, price: 200 }]
-]);
 const phonePattern = /^2547\d{8}$/;
-const payments = db.collection('payments');
 
-export function installPaymentRoutes(app) {
+export function installPaymentRoutes(app, { authService }) {
+  app.use('/api/payments', authService.requireAuth);
+
   app.post('/api/payments', async (req, res, next) => {
     let paymentRef;
     try {
-      const item = products.get(req.body.itemId);
-      const phone = String(req.body.phone || '').replace(/\s/g, '');
-      if (!item || !phonePattern.test(phone)) return res.status(400).json({ error: 'Select a valid coin pack and Kenyan mobile number' });
-      if (!process.env.INTASEND_SECRET_KEY) return res.status(503).json({ error: 'Mobile money payments are not configured on this server' });
+      const item = COIN_PACKS.get(String(req.body?.itemId || ''));
+      const phone = String(req.body?.phone || '').replace(/\s/g, '');
+      if (!item || !phonePattern.test(phone)) {
+        return res.status(400).json({ error: 'Select a valid coin pack and Kenyan mobile number' });
+      }
+      if (!process.env.INTASEND_SECRET_KEY || !firebaseConfigured) {
+        return res.status(503).json({ error: 'Mobile money payments are not configured on this server' });
+      }
 
+      const db = getDb();
+      const payments = db.collection('payments');
       paymentRef = payments.doc(randomUUID());
       await paymentRef.create({
         userId: req.userId,
@@ -27,6 +30,7 @@ export function installPaymentRoutes(app) {
         createdAt: new Date(),
         completedAt: null
       });
+
       const response = await fetch(`${process.env.INTASEND_API_URL || 'https://sandbox.intasend.com'}/api/v1/payment/mpesa-stk-push/`, {
         method: 'POST',
         headers: {
@@ -49,21 +53,27 @@ export function installPaymentRoutes(app) {
       await paymentRef.update({ providerInvoiceId: String(result.id || result.invoice.id) });
       res.status(201).json({ paymentId: paymentRef.id, status: 'pending' });
     } catch (error) {
-      if (paymentRef) await paymentRef.update({ status: 'failed' }).catch(updateError => console.error('Could not mark payment failed:', updateError));
+      if (paymentRef) {
+        await paymentRef.update({ status: 'failed' }).catch(() => {});
+      }
       next(error);
     }
   });
 
   app.get('/api/payments/:id', async (req, res, next) => {
     try {
-      const paymentRef = payments.doc(req.params.id);
+      if (!process.env.INTASEND_SECRET_KEY || !firebaseConfigured) {
+        return res.status(503).json({ error: 'Mobile money payments are not configured on this server' });
+      }
+      const db = getDb();
+      const paymentRef = db.collection('payments').doc(req.params.id);
       const paymentSnapshot = await paymentRef.get();
       if (!paymentSnapshot.exists || paymentSnapshot.data().userId !== req.userId) {
         return res.status(404).json({ error: 'Payment not found' });
       }
       const payment = paymentSnapshot.data();
       if (payment.status !== 'pending') return res.json({ status: payment.status });
-      if (!process.env.INTASEND_SECRET_KEY || !payment.providerInvoiceId) {
+      if (!payment.providerInvoiceId) {
         return res.status(503).json({ error: 'Payment status is not available yet' });
       }
       const response = await fetch(`${process.env.INTASEND_API_URL || 'https://sandbox.intasend.com'}/api/v1/payment/${encodeURIComponent(payment.providerInvoiceId)}/status/`, {
@@ -80,10 +90,10 @@ export function installPaymentRoutes(app) {
         if (!latest.exists || latest.data().status !== 'pending') return;
         const userRef = db.collection('users').doc(req.userId);
         if (completed) {
-          const item = products.get(latest.data().itemId);
+          const item = COIN_PACKS.get(latest.data().itemId);
           const userSnapshot = await transaction.get(userRef);
           transaction.update(paymentRef, { status: 'completed', completedAt: new Date() });
-          transaction.set(userRef, { coins: (userSnapshot.data()?.coins ?? 120) + item.amount }, { merge: true });
+          transaction.set(userRef, { coins: (userSnapshot.data()?.coins ?? STARTING_COINS) + item.amount }, { merge: true });
         } else {
           transaction.update(paymentRef, { status: 'failed' });
         }

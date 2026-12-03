@@ -1,0 +1,68 @@
+import http from 'node:http';
+import cors from 'cors';
+import express from 'express';
+import { Server } from 'socket.io';
+import { createAuthService } from './auth.js';
+import { firebaseConfigured } from './db.js';
+import { installPaymentRoutes } from './payments.js';
+import { installGameRoutes } from './routes/game-routes.js';
+import { installUserRoutes } from './routes/user-routes.js';
+import { installGameSockets } from './sockets/game-sockets.js';
+import { createStore } from './store/index.js';
+
+function isAllowedDevOrigin(origin, configuredOrigin) {
+  if (!origin) return true;
+  if (configuredOrigin && origin === configuredOrigin) return true;
+  return /^https?:\/\/(localhost|127\.0\.0\.1|192\.168\.\d+\.\d+|172\.\d+\.\d+\.\d+)(:\d+)?$/i.test(origin);
+}
+
+export function createApp({
+  store = createStore(),
+  firebaseEnabled = firebaseConfigured,
+  webOrigin = process.env.WEB_ORIGIN || 'http://localhost:5173'
+} = {}) {
+  const app = express();
+  const server = http.createServer(app);
+  const corsOptions = {
+    origin(origin, callback) {
+      if (isAllowedDevOrigin(origin, webOrigin)) {
+        callback(null, true);
+      } else {
+        callback(new Error('Origin not allowed by CORS'));
+      }
+    }
+  };
+
+  const io = new Server(server, { cors: corsOptions });
+  const authService = createAuthService({ store, firebaseEnabled });
+
+  app.use(cors(corsOptions));
+  app.use(express.json({ limit: '32kb' }));
+
+  app.get('/api/health', async (_req, res) => {
+    try {
+      const health = await store.healthCheck();
+      res.json({ ...health, mode: store.mode, firebaseConfigured: firebaseEnabled });
+    } catch (error) {
+      console.error('Health check failed:', error);
+      res.status(503).json({ status: 'error', database: 'unavailable' });
+    }
+  });
+
+  installUserRoutes(app, { store, authService });
+  installGameRoutes(app, { store, authService });
+  installPaymentRoutes(app, { authService });
+
+  app.use((error, _req, res, _next) => {
+    if (error.status === 400 && error.type === 'entity.parse.failed') {
+      return res.status(400).json({ error: 'Request body must be valid JSON' });
+    }
+    console.error(error);
+    res.status(500).json({ error: 'An unexpected server error occurred' });
+  });
+
+  io.use(authService.socketAuth);
+  installGameSockets(io, { store });
+
+  return { app, server, io, store };
+}

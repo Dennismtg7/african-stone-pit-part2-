@@ -81,8 +81,8 @@
 function retry(){
   document.getElementById('status').textContent='Checking…';
   document.getElementById('status').className='status';
-  fetch('/index.html',{cache:'no-store'})
-    .then(()=>{ window.location.href='/index.html'; })
+  fetch('/',{cache:'no-store'})
+    .then(()=>{ window.location.href='/'; })
     .catch(()=>{
       document.getElementById('status').textContent='Still offline. Try again later.';
       document.getElementById('status').className='status';
@@ -93,7 +93,7 @@ function retry(){
 window.addEventListener('online',()=>{
   document.getElementById('status').textContent='✓ Connection restored! Redirecting…';
   document.getElementById('status').className='status online';
-  setTimeout(()=>{ window.location.href='/index.html'; },1200);
+  setTimeout(()=>{ window.location.href='/'; },1200);
 });
 window.addEventListener('offline',()=>{
   document.getElementById('status').textContent='Still offline.';

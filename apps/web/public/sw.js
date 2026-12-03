@@ -2,7 +2,7 @@
    Stone Pit – Chain Capture Pro  |  Service Worker  v1.0
    ============================================================ */
 
-const APP_VERSION   = 'stonepit-v1.0';
+const APP_VERSION   = 'stonepit-v2.0';
 const STATIC_CACHE  = `${APP_VERSION}-static`;
 const DYNAMIC_CACHE = `${APP_VERSION}-dynamic`;
 const OFFLINE_PAGE  = '/offline.html';
@@ -14,8 +14,7 @@ const STATIC_FILES = [
   '/manifest.json',
   '/offline.html',
   '/icons/icon-192.png',
-  '/icons/icon-512.png',
-  /* External fonts — cache on first fetch via dynamic cache */
+  '/icons/icon-512.png'
 ];
 
 /* ── External origins we are happy to cache dynamically ── */
@@ -71,16 +70,11 @@ self.addEventListener('fetch', event => {
   if (request.method !== 'GET') return;
   if (url.protocol === 'chrome-extension:') return;
 
-  /* 2. M-Pesa / IntaSend API — always network only (payment must be live) */
+  /* 2. API, Socket.IO & IntaSend — always network only */
   if (url.hostname.includes('intasend.com') ||
       url.hostname.includes('mpesa') ||
-      url.pathname.includes('/api/')) {
-    event.respondWith(networkOnly(request));
-    return;
-  }
-
-  /* 3. PeerJS signalling — always network */
-  if (url.hostname.includes('peerjs') || url.hostname.includes('0.peerjs.com')) {
+      url.pathname.startsWith('/api/') ||
+      url.pathname.startsWith('/socket.io')) {
     event.respondWith(networkOnly(request));
     return;
   }

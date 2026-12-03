@@ -1,4 +1,5 @@
 import { applicationDefault, cert, getApps, initializeApp } from 'firebase-admin/app';
+import { getAuth } from 'firebase-admin/auth';
 import { getFirestore } from 'firebase-admin/firestore';
 
 const serviceAccount = process.env.FIREBASE_SERVICE_ACCOUNT
@@ -15,11 +16,24 @@ export const firebaseConfigured = Boolean(
   )
 );
 
-if (getApps().length === 0) {
-  initializeApp({
-    credential: serviceAccount ? cert(serviceAccount) : applicationDefault(),
-    ...(process.env.FIREBASE_PROJECT_ID ? { projectId: process.env.FIREBASE_PROJECT_ID } : {})
-  });
+function ensureFirebaseApp() {
+  if (!firebaseConfigured) {
+    throw new Error('Firebase is not configured');
+  }
+  if (getApps().length === 0) {
+    initializeApp({
+      credential: serviceAccount ? cert(serviceAccount) : applicationDefault(),
+      ...(process.env.FIREBASE_PROJECT_ID ? { projectId: process.env.FIREBASE_PROJECT_ID } : {})
+    });
+  }
 }
 
-export const db = getFirestore();
+export function getDb() {
+  ensureFirebaseApp();
+  return getFirestore();
+}
+
+export function getFirebaseAuth() {
+  ensureFirebaseApp();
+  return getAuth();
+}
