@@ -322,6 +322,7 @@ export default function App() {
     activateAudio();
     const token = await getToken();
     if (!token) throw new Error('Sign in before starting an online game');
+    socket?.disconnect();
     const connection = io(socketUrl(), { auth: { token } });
     connection.on('connect_error', error => showError(error));
     connection.on('game:state', ({ game: nextGame, move }) => {
@@ -407,8 +408,11 @@ export default function App() {
           setUser(refreshed);
         }
       } else if (gameMode === 'online') {
-        socket.emit('game:move', { gameId, pit }, response => {
-          if (response.error) showError(new Error(response.error));
+        await new Promise(resolve => {
+          socket.emit('game:move', { gameId, pit }, response => {
+            if (response?.error) showError(new Error(response.error));
+            resolve();
+          });
         });
       } else {
         setGame(await animateMove(game, pit, game.currentPlayer));
@@ -545,7 +549,7 @@ export default function App() {
   return <main className={`page theme-${skin}`}>
     <header className="topbar"><a className="brand" href="#" onClick={event => { event.preventDefault(); setScreen('home'); }}>AFRICAN <span>🪨</span> STONE PIT</a><div className="account">{user ? <><span>🪙 {user.coins}</span><button onClick={logout} title="Sign out">{user.avatar}</button></> : <button className="guest-signin" onClick={() => requireAccount('saved progress and account features')}>Create account</button>}</div></header>
     <nav className="tabs"><button className={tab === 'game' ? 'active' : ''} onClick={() => setTab('game')}>Play</button><button className={tab === 'ranks' ? 'active' : ''} onClick={loadLeaderboard}>Leaderboard</button><button className={tab === 'shop' ? 'active' : ''} onClick={() => guestMode ? requireAccount('the coin shop') : setTab('shop')}>Shop</button><button className={tab === 'profile' ? 'active' : ''} onClick={() => guestMode ? requireAccount('your player profile') : setTab('profile')}>Profile</button></nav>
-    {tab === 'game' && <section className="home-content">
+    {tab === 'game' && screen === 'home' && <section className="home-content">
       <div className="welcome"><div><p className="eyebrow">READY WHEN YOU ARE</p><h1>Welcome, {guestMode ? 'Guest' : user.name}</h1><p className="muted">{guestMode ? 'Play right away. Create a free account to save progress and unlock online features.' : 'Choose a game mode and make your move.'}</p></div><div className="welcome-avatar">{guestMode ? '👤' : user.avatar}</div></div>
       <h2 className="section-title">Choose your game</h2>
       <div className="mode-grid">
@@ -645,7 +649,7 @@ function GameScreen({ game, gameMode, player, user, skin, busy, animatedPit, mus
     </div>
     <div className="game-actions"><button className="secondary" onClick={onExit}>◀ MENU</button><button className="primary" onClick={gameMode === 'online' ? onExit : onAgain}>{gameMode === 'online' ? '◀ BACK TO MENU' : '↻ RESTART'}</button></div>
     <AudioControls track={musicTrack} enabled={soundEnabled} onChange={onAudioChange} />
-    <div className="rule-hint"><strong>1.</strong> Any row + stones → ⛓ Chain! Keep sowing. <strong>2.</strong> Inner row + empty → if opponent inner pit has stones, capture the column. <strong>3.</strong> Outer row + empty → turn ends.</div>
+    <div className="rule-hint"><strong>1.</strong> Any row + stones → ⛓ Chain! Keep sowing. <strong>2.</strong> Inner row + empty → if opponent inner pit has stones, capture the column. <strong>3.</strong> Outer row + empty → turn ends (256-chain safety cap also ends the turn cleanly).</div>
     {game.status === 'finished' && winnerName && <div className="game-celebration" aria-hidden="true">{Array.from({ length: 32 }, (_, index) => <i key={index} style={{ left: `${(index * 37) % 100}%`, animationDelay: `${(index % 6) * 0.17}s`, '--confetti-duration': `${1.6 + (index % 4) * 0.28}s`, background: ['#ffc94d', '#4fd8c4', '#c8372d', '#1f8a55'][index % 4] }} />)}</div>}
     {game.status === 'finished' && <div className="game-over panel"><h2>{winnerName ? `🏆 ${winnerName} wins!` : '🤝 It’s a draw!'}</h2><p>{player1Name}: {game.scores[1]} points · {player2Name}: {game.scores[2]} points</p><button className="primary" onClick={onAgain}>Play again</button></div>}
   </main>;

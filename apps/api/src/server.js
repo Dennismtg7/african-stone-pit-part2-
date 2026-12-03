@@ -82,8 +82,9 @@ app.patch('/api/me', requireAuth, async (req, res, next) => {
     if (name.length < 1 || name.length > 18) return res.status(400).json({ error: 'Name must be 1–18 characters' });
     if (!allowedAvatars.has(avatar)) return res.status(400).json({ error: 'Choose a supported avatar' });
     const userRef = db.collection('users').doc(req.userId);
-    const updated = await userRef.update({ name, avatar });
-    if (!updated.writeTime) return res.status(404).json({ error: 'Player profile is not set up' });
+    const existing = await userRef.get();
+    if (!existing.exists) return res.status(404).json({ error: 'Player profile is not set up' });
+    await userRef.update({ name, avatar });
     const profile = await userRef.get();
     res.json({ user: { id: profile.id, email: req.userEmail, ...profile.data() } });
   } catch (error) {

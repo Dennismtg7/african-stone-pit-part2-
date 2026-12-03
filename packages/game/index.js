@@ -35,7 +35,7 @@ function finishIfEmpty(state) {
   return true;
 }
 
-function playMoveInternal(current, pit, player, frames) {
+function playMoveInternal(current, pit, player, frames, meta = null) {
   if (current.status !== 'active') throw Object.assign(new Error('This game has already ended'), { code: 'INVALID_MOVE' });
   if (player !== current.currentPlayer || !PLAYER_PITS[player]?.includes(pit) || current.pits[pit]?.count < 1) {
     throw Object.assign(new Error('That pit cannot be played'), { code: 'INVALID_MOVE' });
@@ -50,7 +50,7 @@ function playMoveInternal(current, pit, player, frames) {
   let chains = 0;
 
   while (true) {
-    if (++chains > 256) throw Object.assign(new Error('This move would create an endless chain'), { code: 'CHAIN_LIMIT' });
+    chains++;
     const count = state.pits[selected].count;
     if (!count) throw Object.assign(new Error('Chain landed in an empty pit'), { code: 'INVALID_MOVE' });
     state.pits[selected].count = 0;
@@ -64,6 +64,11 @@ function playMoveInternal(current, pit, player, frames) {
     }
 
     if (state.pits[landing].count > 1) {
+      // End the turn gracefully if a cycle reaches the 256-chain safety cap
+      if (chains >= 256) {
+        if (meta) meta.chainCapped = true;
+        break;
+      }
       recordFrame(landing, 'chain');
       selected = landing;
       continue;
@@ -105,9 +110,11 @@ export function chooseAiMove(state, difficulty = 'easy') {
   let bestScore = -Infinity;
   for (const move of moves) {
     let score;
+    const meta = { chainCapped: false };
     try {
-      const result = playMove(state, move, 2);
+      const result = playMoveInternal(state, move, 2, null, meta);
       score = (result.scores[2] - state.scores[2]) * 10 + (result.status === 'finished' && result.scores[2] > result.scores[1] ? 100 : 0);
+      if (meta.chainCapped) score -= 500;
       if (difficulty === 'hard' && result.status !== 'finished') {
         let strongestReply = 0;
         for (const response of PLAYER_PITS[1]) {
